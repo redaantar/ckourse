@@ -6,6 +6,7 @@ mod parser;
 mod playback;
 mod remote;
 mod remote_protocol;
+mod search;
 mod stream_cache;
 mod subtitle;
 mod video_protocol;
