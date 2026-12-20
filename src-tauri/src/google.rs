@@ -127,6 +127,13 @@ pub async fn connect(app: AppHandle) -> Result<AuthStatus, String> {
     Ok(status_from(&tokens))
 }
 
+/// Drive file/folder ids are `[A-Za-z0-9_-]+`. Check before putting one in an
+/// API URL so a crafted id can't redirect the request (with the user's bearer
+/// token) to another endpoint or change its query.
+pub fn is_valid_file_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Return a currently-valid access token, refreshing it if it's expired/near expiry.
 pub async fn valid_access_token() -> Result<String, String> {
     let creds = load_credentials()?;
@@ -274,6 +281,7 @@ window.onload = function() {{ gapi.load('picker', createPicker); }};
 // --- Drive API: recursive folder listing → ParsedCourse ---
 
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -290,6 +298,14 @@ struct DriveFile {
     name: String,
     mime_type: String,
     video_media_metadata: Option<VideoMeta>,
+    shortcut_details: Option<ShortcutDetails>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShortcutDetails {
+    target_id: Option<String>,
+    target_mime_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -304,15 +320,23 @@ pub async fn parse_drive_folder(
     folder_id: String,
     folder_name: String,
 ) -> Result<crate::parser::ParsedCourse, String> {
+    if !is_valid_file_id(&folder_id) {
+        return Err("Invalid Drive folder id".to_string());
+    }
     let token = valid_access_token().await?;
     let client = reqwest::Client::new();
-    let children = list_folder_recursive(&client, &token, &folder_id).await?;
+    let mut walk = Walk::default();
+    walk.visited_folders.insert(folder_id.clone());
+    let children = list_folder_recursive(&client, &token, &folder_id, 0, &mut walk).await?;
     crate::parser::parse_source_tree(&folder_name, children, &format!("gdrive:{folder_id}"))
 }
 
 /// Download a Drive file's bytes via alt=media — subtitles and resources.
 /// Refuses before downloading when the reported size exceeds `max_bytes`.
 pub async fn fetch_file_bytes(file_id: String, max_bytes: u64) -> Result<Vec<u8>, String> {
+    if !is_valid_file_id(&file_id) {
+        return Err("Invalid Drive file id".to_string());
+    }
     let token = valid_access_token().await?;
     let url = format!(
         "https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true"
@@ -335,18 +359,79 @@ pub async fn fetch_file_bytes(file_id: String, max_bytes: u64) -> Result<Vec<u8>
     Ok(resp.bytes().await.map_err(|e| e.to_string())?.to_vec())
 }
 
+/// Upper bound on files + folders one import may list, so a shortcut into a huge
+/// shared drive can't turn an import into a crawl of the whole drive.
+const MAX_WALK_ENTRIES: usize = 10_000;
+/// Deepest folder nesting we descend into below the picked folder.
+const MAX_WALK_DEPTH: usize = 20;
+/// Concurrent metadata requests when resolving a page's shortcuts.
+const SHORTCUT_FETCH_CONCURRENCY: usize = 8;
+
+/// State shared across the whole walk (not just the current path).
+#[derive(Default)]
+struct Walk {
+    /// Every folder listed (or queued to be) so far, root included. A folder
+    /// reached twice — via a shortcut to a sibling, or two shortcuts — is
+    /// listed only the first time.
+    visited_folders: std::collections::HashSet<String>,
+    /// Every file id imported so far, so a shortcut and its target (or two
+    /// shortcuts to one file) don't become duplicate lessons.
+    seen_files: std::collections::HashSet<String>,
+    /// Files + folders emitted so far, checked against MAX_WALK_ENTRIES.
+    entries: usize,
+}
+
+/// Fetch a shortcut target's own metadata. Drive never fills
+/// `videoMediaMetadata` on the shortcut itself, so the target's is the only
+/// source of a duration. `None` on any failure — callers fall back.
+async fn fetch_target_meta(client: &reqwest::Client, token: &str, id: &str) -> Option<DriveFile> {
+    if !is_valid_file_id(id) {
+        return None;
+    }
+    let url = format!(
+        "https://www.googleapis.com/drive/v3/files/{id}?fields={}&supportsAllDrives=true",
+        enc("id,name,mimeType,videoMediaMetadata/durationMillis")
+    );
+    let resp = client.get(&url).bearer_auth(token).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<DriveFile>().await.ok()
+}
+
 /// Recursively list a folder's contents, descending into subfolders.
+///
+/// Shortcuts are replaced by what they point at: a shortcut to a video becomes
+/// that video (a shortcut itself has no bytes to stream; its target's metadata
+/// is fetched for the mime type and duration), and a shortcut to a folder is
+/// listed like a subfolder. `walk` tracks every folder and file seen so far, so
+/// each folder is listed at most once and each file imported at most once —
+/// which also stops shortcut cycles.
 fn list_folder_recursive<'a>(
     client: &'a reqwest::Client,
     token: &'a str,
     folder_id: &'a str,
+    depth: usize,
+    walk: &'a mut Walk,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<Vec<crate::parser::SourceEntry>, String>> + Send + 'a>,
 > {
     Box::pin(async move {
+        use futures::StreamExt;
+
+        if !is_valid_file_id(folder_id) {
+            return Err("Invalid Drive folder id".to_string());
+        }
+        if depth > MAX_WALK_DEPTH {
+            return Err(format!(
+                "This folder is nested too deeply to import (over {MAX_WALK_DEPTH} levels)"
+            ));
+        }
+
         let mut entries = Vec::new();
         let mut page_token: Option<String> = None;
-        let fields = "nextPageToken,files(id,name,mimeType,videoMediaMetadata/durationMillis)";
+        let fields = "nextPageToken,files(id,name,mimeType,videoMediaMetadata/durationMillis,\
+                      shortcutDetails(targetId,targetMimeType))";
 
         loop {
             let q = format!("'{folder_id}' in parents and trashed = false");
@@ -374,9 +459,67 @@ fn list_folder_recursive<'a>(
             let list: FileList =
                 serde_json::from_str(&body).map_err(|e| format!("Bad Drive list response: {e}"))?;
 
-            for f in list.files {
+            // Resolve this page's non-folder shortcut targets up front, with
+            // bounded concurrency. Folder targets only need their id.
+            let target_ids: std::collections::HashSet<String> = list
+                .files
+                .iter()
+                .filter(|f| f.mime_type == SHORTCUT_MIME)
+                .filter_map(|f| f.shortcut_details.as_ref())
+                .filter(|d| d.target_mime_type.as_deref() != Some(FOLDER_MIME))
+                .filter_map(|d| d.target_id.clone())
+                .filter(|id| is_valid_file_id(id) && !walk.seen_files.contains(id))
+                .collect();
+            let mut targets: std::collections::HashMap<String, DriveFile> =
+                futures::stream::iter(target_ids)
+                    .map(|id| async move { fetch_target_meta(client, token, &id).await })
+                    .buffer_unordered(SHORTCUT_FETCH_CONCURRENCY)
+                    .filter_map(|meta| async move { meta.map(|m| (m.id.clone(), m)) })
+                    .collect()
+                    .await;
+
+            for mut f in list.files {
+                if f.mime_type == SHORTCUT_MIME {
+                    let Some((target_id, target_mime)) = f
+                        .shortcut_details
+                        .take()
+                        .and_then(|d| Some((d.target_id?, d.target_mime_type.unwrap_or_default())))
+                    else {
+                        continue; // dangling shortcut: nothing to play
+                    };
+                    if !is_valid_file_id(&target_id) {
+                        continue;
+                    }
+                    // Keep the shortcut's own name (that's what the user sees
+                    // and orders by in this folder), but the target's type and
+                    // metadata.
+                    match targets.remove(&target_id) {
+                        Some(target) => {
+                            f.mime_type = target.mime_type;
+                            f.video_media_metadata = target.video_media_metadata;
+                        }
+                        None => {
+                            f.mime_type = target_mime;
+                            f.video_media_metadata = None;
+                        }
+                    }
+                    f.id = target_id;
+                    // Unknown type and no extension to classify by: we can't
+                    // tell what this is, so leave it out.
+                    if f.mime_type.is_empty() && !f.name.contains('.') {
+                        continue;
+                    }
+                }
+
                 if f.mime_type == FOLDER_MIME {
-                    let children = list_folder_recursive(client, token, &f.id).await?;
+                    // Root, an ancestor (shortcut cycle), or a folder already
+                    // listed elsewhere in this course: list each folder once.
+                    if !is_valid_file_id(&f.id) || !walk.visited_folders.insert(f.id.clone()) {
+                        continue;
+                    }
+                    bump_entries(walk)?;
+                    let children =
+                        list_folder_recursive(client, token, &f.id, depth + 1, walk).await?;
                     entries.push(crate::parser::SourceEntry {
                         uri: format!("gdrive:{}", f.id),
                         name: f.name,
@@ -386,6 +529,10 @@ fn list_folder_recursive<'a>(
                         children,
                     });
                 } else {
+                    if !walk.seen_files.insert(f.id.clone()) {
+                        continue; // same file already imported via another path
+                    }
+                    bump_entries(walk)?;
                     let duration_secs = f
                         .video_media_metadata
                         .and_then(|m| m.duration_millis)
@@ -411,6 +558,16 @@ fn list_folder_recursive<'a>(
 
         Ok(entries)
     })
+}
+
+fn bump_entries(walk: &mut Walk) -> Result<(), String> {
+    walk.entries += 1;
+    if walk.entries > MAX_WALK_ENTRIES {
+        return Err(format!(
+            "This folder is too large to import (over {MAX_WALK_ENTRIES} items)"
+        ));
+    }
+    Ok(())
 }
 
 pub fn status() -> Result<AuthStatus, String> {

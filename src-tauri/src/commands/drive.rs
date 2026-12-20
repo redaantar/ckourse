@@ -78,3 +78,21 @@ pub fn drive_auth_status() -> Result<google::AuthStatus, String> {
 pub fn drive_disconnect() -> Result<(), String> {
     google::disconnect()
 }
+
+/// What the `gdrive://` protocol learned about a lesson's file — Drive's
+/// mimeType and the last failure Drive reported — so the player can explain
+/// why a video won't load.
+#[tauri::command]
+pub fn drive_playback_diagnostics(
+    file_id: String,
+) -> Option<crate::drive_protocol::DriveDiagnostics> {
+    crate::drive_protocol::diagnostics(&file_id)
+}
+
+/// The user chose "Play anyway" on a file Google flagged as malware or spam:
+/// let the `gdrive://` protocol download it with `acknowledgeAbuse=true` for
+/// the rest of this session.
+#[tauri::command]
+pub fn drive_acknowledge_abuse(file_id: String) -> Result<(), String> {
+    crate::drive_protocol::acknowledge_abuse(&file_id)
+}

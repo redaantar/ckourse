@@ -52,7 +52,8 @@ export function SidebarSearch({ collapsed }: SidebarSearchProps) {
         target instanceof HTMLTextAreaElement ||
         !!target?.isContentEditable;
       const isSlash = e.key === "/" && !typing && !e.metaKey && !e.ctrlKey;
-      const isCmdK = e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey);
+      // Autofill and some IMEs dispatch keydown with no `key`, so guard it.
+      const isCmdK = e.key?.toLowerCase() === "k" && (e.metaKey || e.ctrlKey);
       if (isSlash || isCmdK) {
         e.preventDefault();
         openModal();

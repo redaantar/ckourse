@@ -31,3 +31,5 @@ dist-ssr
 
 # Specific files
 lemonsqueezy.txt
+
+*.tsbuildinfo
