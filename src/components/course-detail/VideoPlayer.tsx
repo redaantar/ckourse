@@ -26,12 +26,20 @@ import {
   CaretRightIcon as CaretRight,
   GearSixIcon as GearSix,
   GoogleDriveLogoIcon as GoogleDriveLogo,
+  WarningIcon as Warning,
 } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 import { formatVideoTime } from "@/lib/format";
 import type { Lesson, Subtitle, VideoPlayerHandle } from "@/types";
 import { getSubtitleVtt } from "@/lib/store";
-import { driveAuthStatus, driveConnect, driveCredentialsStatus } from "@/lib/drive";
+import {
+  driveAcknowledgeAbuse,
+  driveAuthStatus,
+  driveConnect,
+  driveCredentialsStatus,
+  drivePlaybackDiagnostics,
+  type DrivePlaybackDiagnostics,
+} from "@/lib/drive";
 import { reportError } from "@/lib/posthog";
 import { EASE_OUT } from "@/lib/constants";
 import { courseColor } from "@/lib/color";
@@ -102,6 +110,52 @@ function bufferedAheadSeconds(v: HTMLVideoElement): number {
     if (buf.start(i) <= t + 0.1 && t <= buf.end(i)) return buf.end(i) - t;
   }
   return 0;
+}
+
+// Containers the app's webview plays. Anything else on Drive (MKV, AVI, WMV,
+// MPEG-TS, FLV, MOV on Windows, …) fails as "no supported sources".
+const PLAYABLE_DRIVE_MIME = new Set(["video/mp4", "video/webm", "video/ogg", "video/x-m4v"]);
+
+// Drive load failures already sent to telemetry this session, keyed by
+// lesson + reason, so repeated retries of one broken lesson report once.
+const reportedDriveFailures = new Set<string>();
+
+// Drive file ids the user chose to "Play anyway" despite Drive's malware/spam
+// flag. If the acknowledged retry is still refused, Drive won't allow it for
+// this user (only owners can acknowledge), so we stop offering the button.
+const abuseAcknowledgedFiles = new Set<string>();
+
+// Explain a failed Drive lesson from what the gdrive:// protocol recorded:
+// Drive's refusal reason when it refused the download, otherwise the file's
+// format when the bytes arrived but the player can't decode them.
+function driveErrorMessage(diag: DrivePlaybackDiagnostics | null): string | null {
+  const reason = diag?.error?.reason;
+  const status = diag?.error?.status;
+  if (reason === "downloadQuotaExceeded") {
+    return "Google Drive has paused downloads of this video because it's been downloaded too many times. Try again in a few hours, or make a copy in your own Drive and import that.";
+  }
+  if (reason === "cannotDownloadAbusiveFile") {
+    // Reached only after the user already chose "Play anyway" and Drive still
+    // refused: Drive lets only a file's owner acknowledge the warning.
+    return "Google Drive flagged this video as possible malware or spam and won't let you download it. Only its owner can get it unblocked.";
+  }
+  if (reason === "notAVideo") {
+    return "This Drive item isn't a video file, so it can't be played.";
+  }
+  if (reason === "userRateLimitExceeded" || reason === "rateLimitExceeded" || status === 429) {
+    return "Google Drive is limiting requests right now. Wait a minute and try again.";
+  }
+  if (reason === "notFound" || status === 404) {
+    return "This video is no longer on Google Drive, or you've lost access to it. If the course folder moved, import it again.";
+  }
+  if (status === 403) {
+    return "Google Drive won't let you download this video. The owner may have turned off downloads or removed your access.";
+  }
+  if (reason === "network") return null; // the generic connection message fits
+  if (!diag?.error && diag?.mimeType && !PLAYABLE_DRIVE_MIME.has(diag.mimeType)) {
+    return `This video's format (${diag.mimeType}) can't be played in Ckourse. Convert it to MP4 and upload it to Drive again.`;
+  }
+  return null;
 }
 
 // HTMLMediaElement.play() returns a Promise that rejects with NotSupportedError,
@@ -264,6 +318,9 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   // True when Drive credentials are missing entirely (cleared in Settings):
   // reconnecting can't work, the user must re-add credentials in Settings.
   const [needsSetup, setNeedsSetup] = useState(false);
+  // True when Drive flagged the file as possible malware/spam: the user can
+  // choose to play it anyway, at their own risk.
+  const [needsAbuseAck, setNeedsAbuseAck] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [volume, setVolume] = useState(defaultVolume / 100);
   const [showControls, setShowControls] = useState(true);
@@ -290,6 +347,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   const starvedRef = useRef(false);
   // Mirrors isSeeking for handlers that shouldn't re-render to see it.
   const isSeekingRef = useRef(false);
+
+  // Identifies the lesson currently shown, so async error handling can tell
+  // when the user moved to another lesson while it was awaiting.
+  const lessonKey = lesson ? `${lesson.id}:${lesson.videoPath}` : null;
+  const lessonKeyRef = useRef(lessonKey);
+  lessonKeyRef.current = lessonKey;
 
   const isRemoteSource =
     !!lesson &&
@@ -393,6 +456,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     setLoadError(null);
     setNeedsReconnect(false);
     setNeedsSetup(false);
+    setNeedsAbuseAck(false);
     // Start in the buffering state so the spinner shows immediately while the
     // new source loads (the `waiting` event doesn't fire during initial metadata
     // fetch); `canplay`/`playing` clear it once the video is ready.
@@ -464,7 +528,12 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     let cancelled = false;
     Promise.all(
       subtitles.map(async (sub, idx) => {
-        const vtt = await getSubtitleVtt(sub.path);
+        // A subtitle file that was moved or deleted since import shouldn't take
+        // the lesson's other tracks down with it: that track just has no cues.
+        const vtt = await getSubtitleVtt(sub.path).catch((err: unknown) => {
+          console.warn("[subtitles] couldn't load", sub.path, err);
+          return "";
+        });
         return [idx, parseVttCues(vtt)] as [
           number,
           { start: number; end: number; text: string }[],
@@ -893,6 +962,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     setLoadError(null);
     setNeedsReconnect(false);
     setNeedsSetup(false);
+    setNeedsAbuseAck(false);
     setIsBuffering(true);
     v.load();
     const onReady = () => {
@@ -907,9 +977,14 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
   // access/refresh token lapsed (test-mode tokens expire ~weekly), which looks
   // like a generic media error but is fixed by reconnecting, not retrying.
   const surfaceLoadError = useCallback(async () => {
+    const key = lessonKeyRef.current;
+    // After each await: bail if the user switched lessons in the meantime, so
+    // this lesson's error doesn't land on the next one.
+    const stale = () => lessonKeyRef.current !== key;
     setIsBuffering(false);
     setNeedsReconnect(false);
     setNeedsSetup(false);
+    setNeedsAbuseAck(false);
     if (!navigator.onLine) {
       setLoadError("You're offline. Reconnect to keep watching.");
       return;
@@ -917,6 +992,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     if (lesson?.videoPath.startsWith("gdrive:")) {
       // Credentials cleared entirely → reconnecting can't help; send to Settings.
       const credsSet = await driveCredentialsStatus().catch(() => true);
+      if (stale()) return;
       if (!credsSet) {
         setNeedsSetup(true);
         setLoadError("Google Drive isn't set up. Add your credentials in Settings to watch this course.");
@@ -926,9 +1002,56 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       const connected = await driveAuthStatus()
         .then((s) => s.connected)
         .catch(() => true); // on an inconclusive check, fall back to the generic message
+      if (stale()) return;
       if (!connected) {
         setNeedsReconnect(true);
         setLoadError("Your Google Drive connection expired. Reconnect to keep watching.");
+        return;
+      }
+      // Connected, so the failure is about this one file. Ask the protocol why
+      // and report it: the media error alone says only "no supported sources".
+      const fileId = lesson.videoPath.slice("gdrive:".length);
+      const diag = await drivePlaybackDiagnostics(fileId).catch(() => null);
+      if (stale()) return;
+      const media = videoRef.current?.error;
+      const reason = diag?.error?.reason ?? diag?.mimeType ?? "unknown";
+      // Network failures are the user's connection, not a Drive problem worth
+      // reporting. No Drive file ids or Drive's free-text message (it can
+      // include file names) leave the machine.
+      const reportKey = `${lesson.id}:${reason}`;
+      if (
+        navigator.onLine &&
+        diag?.error?.reason !== "network" &&
+        !reportedDriveFailures.has(reportKey)
+      ) {
+        reportedDriveFailures.add(reportKey);
+        reportError(
+          new Error(`Drive playback failed: ${reason}`),
+          "VideoPlayer.driveLoadError",
+          {
+            lessonId: lesson.id,
+            driveStatus: diag?.error?.status,
+            driveReason: diag?.error?.reason,
+            driveMimeType: diag?.mimeType,
+            driveSize: diag?.size,
+            mediaErrorCode: media?.code,
+            mediaErrorMessage: media?.message,
+          },
+        );
+      }
+      if (
+        diag?.error?.reason === "cannotDownloadAbusiveFile" &&
+        !abuseAcknowledgedFiles.has(fileId)
+      ) {
+        setNeedsAbuseAck(true);
+        setLoadError(
+          "Google Drive flagged this video as possible malware or spam. You can play it anyway, at your own risk.",
+        );
+        return;
+      }
+      const message = driveErrorMessage(diag);
+      if (message) {
+        setLoadError(message);
         return;
       }
     }
@@ -939,7 +1062,7 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
       return;
     }
     setLoadError("Couldn't load this video. Check your connection and try again.");
-  }, [lesson?.videoPath]);
+  }, [lesson?.videoPath, lesson?.id]);
 
   // Reconnect Drive (opens the system browser), then retry from where we were.
   const handleReconnect = useCallback(async () => {
@@ -951,14 +1074,29 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
     handleRetry();
   }, [handleRetry]);
 
+  // The user accepted Drive's malware/spam warning: tell the protocol to stream
+  // this file with acknowledgement, then retry from where we were.
+  const handlePlayAnyway = useCallback(async () => {
+    if (!lesson?.videoPath.startsWith("gdrive:")) return;
+    const fileId = lesson.videoPath.slice("gdrive:".length);
+    try {
+      await driveAcknowledgeAbuse(fileId);
+    } catch {
+      return; // leave the warning showing
+    }
+    abuseAcknowledgedFiles.add(fileId);
+    handleRetry();
+  }, [lesson?.videoPath, handleRetry]);
+
   // Auto-retry once the network comes back while an error is showing. Skip it for
-  // auth failures — coming back online won't refresh an expired Drive token.
+  // auth failures — coming back online won't refresh an expired Drive token — and
+  // for Drive's malware flag, which waits on the user's choice.
   useEffect(() => {
-    if (!loadError || needsReconnect || needsSetup) return;
+    if (!loadError || needsReconnect || needsSetup || needsAbuseAck) return;
     const onOnline = () => handleRetry();
     window.addEventListener("online", onOnline);
     return () => window.removeEventListener("online", onOnline);
-  }, [loadError, needsReconnect, needsSetup, handleRetry]);
+  }, [loadError, needsReconnect, needsSetup, needsAbuseAck, handleRetry]);
 
   const getSeekRatio = (e: ReactMouseEvent | MouseEvent) => {
     if (!seekBarRef.current) return 0;
@@ -1258,6 +1396,14 @@ export const VideoPlayer = forwardRef<VideoPlayerHandle, VideoPlayerProps>(funct
               >
                 <GoogleDriveLogo className="size-4" weight="fill" />
                 Reconnect Google Drive
+              </button>
+            ) : needsAbuseAck ? (
+              <button
+                onClick={handlePlayAnyway}
+                className="flex items-center gap-2 rounded-full bg-white px-4 py-2.5 font-sans text-sm font-medium text-black transition-opacity hover:opacity-90"
+              >
+                <Warning className="size-4" weight="bold" />
+                Play anyway
               </button>
             ) : (
               <button

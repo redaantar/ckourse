@@ -62,3 +62,37 @@ export async function driveAuthStatus(): Promise<DriveAuthStatus> {
 export async function driveDisconnect(): Promise<void> {
   return invoke("drive_disconnect");
 }
+
+export interface DriveFailure {
+  /** HTTP status from Drive (0 when no response, e.g. a network failure). */
+  status: number;
+  /** Drive's reason, e.g. "downloadQuotaExceeded", or ours: "notAVideo", "network". */
+  reason: string | null;
+  message: string;
+}
+
+export interface DrivePlaybackDiagnostics {
+  /** Drive's own mimeType for the file. */
+  mimeType: string | null;
+  size: number | null;
+  /** Set when the lesson points at a shortcut: the file actually streamed. */
+  resolvedId: string | null;
+  /** The most recent failure Drive reported for this file, if any. */
+  error: DriveFailure | null;
+}
+
+/** What the gdrive:// protocol recorded about a lesson's file during playback. */
+export async function drivePlaybackDiagnostics(
+  fileId: string,
+): Promise<DrivePlaybackDiagnostics | null> {
+  return invoke<DrivePlaybackDiagnostics | null>("drive_playback_diagnostics", { fileId });
+}
+
+/**
+ * Accept Drive's malware/spam warning for a file so the gdrive:// protocol
+ * streams it with `acknowledgeAbuse=true`. Reload the video afterwards. Drive
+ * honours this only for the file's owner.
+ */
+export async function driveAcknowledgeAbuse(fileId: string): Promise<void> {
+  return invoke("drive_acknowledge_abuse", { fileId });
+}

@@ -102,6 +102,8 @@ pub fn run() {
             commands::parse_drive_folder,
             commands::drive_auth_status,
             commands::drive_disconnect,
+            commands::drive_playback_diagnostics,
+            commands::drive_acknowledge_abuse,
             commands::get_servers,
             commands::save_server,
             commands::delete_server,
