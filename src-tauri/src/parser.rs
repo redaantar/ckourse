@@ -220,7 +220,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
 
     if has_root_videos && !has_subfolders {
         // Pattern 1: Flat
-        let (lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, folder_path);
+        let (lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, false);
         used_positional_subtitle = positional;
         sections = vec![ParsedSection {
             title: title.clone(),
@@ -255,6 +255,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
                 // Pattern 3: Two levels — subsections contain videos
                 let mut sub_sorted = content_sub_folders;
                 sub_sorted.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+                let first_section = sections.len();
 
                 for (j, sub_folder) in sub_sorted.iter().enumerate() {
                     let (ss_files, ss_folders) = match read_directory(&sub_folder.path) {
@@ -275,7 +276,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
                         continue;
                     }
 
-                    let (lessons, positional) = build_lessons_from_files(&ss_videos, &ss_subtitles, &ss_other, &sub_folder.path);
+                    let (lessons, positional) = build_lessons_from_files(&ss_videos, &ss_subtitles, &ss_other, true);
                     if positional {
                         used_positional_subtitle = true;
                     }
@@ -287,9 +288,21 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
                         lessons,
                     });
                 }
+
+                // Files beside the subsections ("Module 1/Workbook.pdf") go to
+                // the module's first lesson.
+                if let Some(lesson) = sections.get_mut(first_section).and_then(|s| s.lessons.first_mut()) {
+                    for file in sub_other.iter().filter(|f| is_known_resource(&f.extension, &f.name)) {
+                        lesson.resources.push(ParsedResource {
+                            title: clean_display_name(&file.name),
+                            path: file.path.to_string_lossy().to_string(),
+                            resource_type: classify_resource(&file.extension, &file.name),
+                        });
+                    }
+                }
             } else if !sub_videos.is_empty() {
                 // Pattern 2: Direct section with videos
-                let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, &folder.path);
+                let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, true);
                 if positional {
                     used_positional_subtitle = true;
                 }
@@ -323,7 +336,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
         sections = Vec::new();
 
         // Root videos become a virtual section
-        let (root_lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, folder_path);
+        let (root_lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, false);
         if positional {
             used_positional_subtitle = true;
         }
@@ -357,7 +370,7 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
                 continue;
             }
 
-            let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, &folder.path);
+            let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, true);
             if positional {
                 used_positional_subtitle = true;
             }
@@ -506,7 +519,7 @@ fn build_lessons_from_files(
     videos: &[&FileEntry],
     subtitles: &[&FileEntry],
     other_files: &[&FileEntry],
-    _folder_path: &Path,
+    in_section: bool,
 ) -> (Vec<ParsedLesson>, bool) {
     let mut sorted_videos: Vec<&&FileEntry> = videos.iter().collect();
 
@@ -644,11 +657,11 @@ fn build_lessons_from_files(
 
     let video_names: Vec<&str> = sorted_videos.iter().map(|v| v.name.as_str()).collect();
     for file in other_files {
-        if let Some(i) = orphan_pdf_lesson(&file.name, &video_names, &video_numbers) {
+        if let Some(i) = unmatched_file_lesson(&file.name, &video_names, &video_numbers, in_section) {
             lessons[i].resources.push(ParsedResource {
                 title: clean_display_name(&file.name),
                 path: file.path.to_string_lossy().to_string(),
-                resource_type: ResourceType::Pdf,
+                resource_type: classify_resource(&file.extension, &file.name),
             });
         }
     }
@@ -955,6 +968,35 @@ fn orphan_pdf_lesson(
         .iter()
         .rposition(|v| extract_leading_number(v).is_some_and(|n| n < number));
     Some(preceding.unwrap_or(0))
+}
+
+/// Lesson for a file that matched no video by name or number. Numbered PDFs
+/// follow `orphan_pdf_lesson`. In a section folder, any other document, text,
+/// archive or image goes to the section's first lesson, so a "Workbook.pdf"
+/// beside the videos still shows up. At the course root (`in_section` false)
+/// unmatched files are already course-level resources, so they get no lesson.
+fn unmatched_file_lesson(
+    file_name: &str,
+    video_names: &[&str],
+    video_numbers: &HashMap<u32, usize>,
+    in_section: bool,
+) -> Option<usize> {
+    if video_names.is_empty()
+        || video_names
+            .iter()
+            .any(|v| resource_belongs_to(file_name, v, video_numbers))
+    {
+        return None;
+    }
+    if let Some(i) = orphan_pdf_lesson(file_name, video_names, video_numbers) {
+        return Some(i);
+    }
+    (in_section && is_known_resource(&ext_of(file_name), file_name)).then_some(0)
+}
+
+/// A document, text file, archive or image, not some unrecognised file.
+fn is_known_resource(ext: &str, name: &str) -> bool {
+    !matches!(classify_resource(ext, name), ResourceType::Other)
 }
 
 fn subtitle_base_name(filename: &str) -> String {
@@ -1725,6 +1767,7 @@ fn build_lessons_from_source(
     videos: &[&SourceEntry],
     subtitles: &[&SourceEntry],
     other_files: &[&SourceEntry],
+    in_section: bool,
 ) -> (Vec<ParsedLesson>, bool) {
     let mut sorted_videos: Vec<&&SourceEntry> = videos.iter().collect();
     let has_numbers = sorted_videos.iter().any(|v| {
@@ -1796,11 +1839,11 @@ fn build_lessons_from_source(
 
     let video_names: Vec<&str> = sorted_videos.iter().map(|v| v.name.as_str()).collect();
     for file in other_files {
-        if let Some(i) = orphan_pdf_lesson(&file.name, &video_names, &video_numbers) {
+        if let Some(i) = unmatched_file_lesson(&file.name, &video_names, &video_numbers, in_section) {
             lessons[i].resources.push(ParsedResource {
                 title: clean_display_name(&file.name),
                 path: file.uri.clone(),
-                resource_type: ResourceType::Pdf,
+                resource_type: classify_resource(&ext_of(&file.name), &file.name),
             });
         }
     }
@@ -1840,7 +1883,7 @@ pub fn parse_source_tree(
 
     if has_root_videos && !has_subfolders {
         // Pattern 1: Flat
-        let (lessons, pos) = build_lessons_from_source(&root.videos, &root.subtitles, &root.other);
+        let (lessons, pos) = build_lessons_from_source(&root.videos, &root.subtitles, &root.other, false);
         used_positional = pos;
         sections.push(ParsedSection { title: title.clone(), order: 0, lessons });
     } else if !has_root_videos && has_subfolders && subfolders_have_videos {
@@ -1855,12 +1898,13 @@ pub fn parse_source_tree(
                 // Pattern 3: Two levels
                 let mut subfolders = sub.content_folders.clone();
                 subfolders.sort_by(|a, b| extract_sort_key(&a.name).cmp(&extract_sort_key(&b.name)));
+                let first_section = sections.len();
                 for (j, sf) in subfolders.iter().enumerate() {
                     let ss = split_source_children(&sf.children);
                     if ss.videos.is_empty() {
                         continue;
                     }
-                    let (lessons, pos) = build_lessons_from_source(&ss.videos, &ss.subtitles, &ss.other);
+                    let (lessons, pos) = build_lessons_from_source(&ss.videos, &ss.subtitles, &ss.other, true);
                     if pos {
                         used_positional = true;
                     }
@@ -1874,9 +1918,21 @@ pub fn parse_source_tree(
                         lessons,
                     });
                 }
+
+                // Files beside the subsections ("Module 1/Workbook.pdf") go to
+                // the module's first lesson.
+                if let Some(lesson) = sections.get_mut(first_section).and_then(|s| s.lessons.first_mut()) {
+                    for file in sub.other.iter().filter(|f| is_known_resource(&ext_of(&f.name), &f.name)) {
+                        lesson.resources.push(ParsedResource {
+                            title: clean_display_name(&file.name),
+                            path: file.uri.clone(),
+                            resource_type: classify_resource(&ext_of(&file.name), &file.name),
+                        });
+                    }
+                }
             } else if !sub.videos.is_empty() {
                 // Pattern 2: Direct section with videos
-                let (lessons, pos) = build_lessons_from_source(&sub.videos, &sub.subtitles, &sub.other);
+                let (lessons, pos) = build_lessons_from_source(&sub.videos, &sub.subtitles, &sub.other, true);
                 if pos {
                     used_positional = true;
                 }
@@ -1902,7 +1958,7 @@ pub fn parse_source_tree(
         }
     } else if has_root_videos && has_subfolders {
         // Pattern 4: Mixed
-        let (root_lessons, pos) = build_lessons_from_source(&root.videos, &root.subtitles, &root.other);
+        let (root_lessons, pos) = build_lessons_from_source(&root.videos, &root.subtitles, &root.other, false);
         if pos {
             used_positional = true;
         }
@@ -1919,7 +1975,7 @@ pub fn parse_source_tree(
             if sub.videos.is_empty() {
                 continue;
             }
-            let (lessons, pos) = build_lessons_from_source(&sub.videos, &sub.subtitles, &sub.other);
+            let (lessons, pos) = build_lessons_from_source(&sub.videos, &sub.subtitles, &sub.other, true);
             if pos {
                 used_positional = true;
             }
@@ -2022,6 +2078,25 @@ mod tests {
         assert_eq!(lesson("2. Screenshot.png"), None);
     }
 
+    #[test]
+    fn unmatched_section_files_go_to_the_first_lesson() {
+        let videos = ["1. Intro.mp4", "4. How an app works.mp4"];
+        let counts = super::leading_number_counts(videos.iter().copied());
+        let lesson = |file: &str, in_section: bool| super::unmatched_file_lesson(file, &videos, &counts, in_section);
+
+        assert_eq!(lesson("Workbook.pdf", true), Some(0));
+        assert_eq!(lesson("Slides.pptx", true), Some(0));
+        assert_eq!(lesson("Starter code.zip", true), Some(0));
+        // Numbered PDFs still go to the closest preceding lesson.
+        assert_eq!(lesson("8. Cheatsheet.pdf", true), Some(1));
+        // Matched files are already attached; unknown types are skipped.
+        assert_eq!(lesson("4. Slides.pdf", true), None);
+        assert_eq!(lesson("setup.exe", true), None);
+        // At the course root, unmatched files stay course-level only.
+        assert_eq!(lesson("Workbook.pdf", false), None);
+        assert_eq!(lesson("8. Cheatsheet.pdf", false), Some(1));
+    }
+
     use super::*;
 
     // --- remote sources (SFTP / WebDAV / S3) ---
@@ -2065,6 +2140,35 @@ mod tests {
         assert_eq!(course.sections[0].lessons[0].video_path, "srv:srv-1:/Course/01 - Intro.mp4");
         // The PDF is a course resource, not a lesson.
         assert_eq!(course.resources.len(), 1);
+        assert!(course.sections[0].lessons.iter().all(|l| l.resources.is_empty()));
+    }
+
+    #[test]
+    fn remote_unmatched_files_in_a_section_folder_are_kept() {
+        let children = vec![
+            remote_folder(
+                "01 - Basics",
+                vec![remote_file("01 - Hello.mp4"), remote_file("02 - Types.mp4"), remote_file("Workbook.pdf")],
+            ),
+            remote_folder(
+                "02 - Advanced",
+                vec![
+                    remote_file("Handout.docx"),
+                    remote_folder("01 - Traits", vec![remote_file("01 - Intro.mp4")]),
+                    remote_folder("02 - Macros", vec![remote_file("01 - Intro.mp4")]),
+                ],
+            ),
+        ];
+        let course = parse_source_tree("Rust", children, "srv:srv-1:/Course").unwrap();
+        let names = |s: usize, l: usize| -> Vec<String> {
+            course.sections[s].lessons[l].resources.iter().map(|r| r.title.clone()).collect()
+        };
+
+        assert_eq!(names(0, 0), vec!["Workbook"]);
+        assert!(names(0, 1).is_empty());
+        // A file beside subsections goes to the module's first lesson.
+        assert_eq!(names(1, 0), vec!["Handout"]);
+        assert!(names(2, 0).is_empty());
     }
 
     #[test]
@@ -2319,6 +2423,34 @@ mod tests {
         let has_file_sub = |l: &ParsedLesson| l.subtitles.iter().any(|s| !s.path.contains("#subtitle:"));
         assert!(has_file_sub(lesson1), "Lesson 1 should have subtitle from Subs/ folder");
         assert!(has_file_sub(lesson2), "Lesson 2 should have subtitle from Subs/ folder");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Integration: unmatched files in a section folder ---
+
+    #[test]
+    fn parse_folder_keeps_unmatched_section_files() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join("ckourse_test_unmatched_section_files");
+        let _ = fs::remove_dir_all(&dir);
+        let section = dir.join("01 - Basics");
+        fs::create_dir_all(&section).unwrap();
+        fs::write(section.join("01 - Intro.mp4"), b"").unwrap();
+        fs::write(section.join("02 - Setup.mp4"), b"").unwrap();
+        fs::write(section.join("Workbook.pdf"), b"").unwrap();
+        fs::write(section.join("tool.exe"), b"").unwrap();
+        fs::write(dir.join("Syllabus.pdf"), b"").unwrap();
+
+        let result = parse_folder(&dir).unwrap();
+        let lessons = &result.sections[0].lessons;
+        let names: Vec<&str> = lessons[0].resources.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(names, vec!["Workbook"]);
+        assert!(matches!(lessons[0].resources[0].resource_type, ResourceType::Pdf));
+        assert!(lessons[1].resources.is_empty());
+        // Root files stay course-level.
+        assert_eq!(result.resources.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
