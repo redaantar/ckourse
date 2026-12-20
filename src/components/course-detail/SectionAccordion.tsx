@@ -13,6 +13,16 @@ import { ProgressRing } from "@/components/ui/progress-ring";
 
 interface SectionAccordionProps {
   section: Section;
+  /** The lessons to list when the curriculum is filtered; all of them otherwise. */
+  visibleLessons?: Lesson[];
+  /** Hold the section open, e.g. while filtering, so matches are visible. */
+  forceOpen?: boolean;
+  /** Set (to a new value each time) to open this section and scroll it into view. */
+  revealKey?: string;
+  /** The lesson to scroll to when revealing; the section header otherwise. */
+  revealLessonId?: number;
+  /** Called once the reveal has scrolled into view. */
+  onRevealed?: () => void;
   activeLessonId: number | undefined;
   onSelectLesson: (lesson: Lesson) => void;
   onToggleComplete: (lessonId: number) => void;
@@ -21,6 +31,11 @@ interface SectionAccordionProps {
 
 export function SectionAccordion({
   section,
+  visibleLessons = section.lessons,
+  forceOpen = false,
+  revealKey,
+  revealLessonId,
+  onRevealed,
   activeLessonId,
   onSelectLesson,
   onToggleComplete,
@@ -35,11 +50,27 @@ export function SectionAccordion({
   const allComplete =
     completedCount === section.lessons.length && section.lessons.length > 0;
   const hasActiveLesson = section.lessons.some((l) => l.id === activeLessonId);
-  const [open, setOpen] = useState(hasActiveLesson);
+  const [open, setOpen] = useState(forceOpen || hasActiveLesson);
 
   useEffect(() => {
-    setOpen(hasActiveLesson);
-  }, [hasActiveLesson]);
+    setOpen(forceOpen || hasActiveLesson);
+  }, [hasActiveLesson, forceOpen]);
+
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!revealKey) return;
+    setOpen(true);
+    // Wait for the open transition so the target has its final position
+    const timer = setTimeout(() => {
+      const target =
+        (revealLessonId != null &&
+          rootRef.current?.querySelector(`[data-lesson-id="${revealLessonId}"]`)) ||
+        rootRef.current;
+      target?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      onRevealed?.();
+    }, 360);
+    return () => clearTimeout(timer);
+  }, [revealKey]);
   const sectionDuration = section.lessons.reduce(
     (sum, l) => sum + l.duration,
     0,
@@ -48,7 +79,7 @@ export function SectionAccordion({
   const sectionPct = section.lessons.length ? (completedCount / section.lessons.length) * 100 : 0;
 
   return (
-    <div className="py-0.5">
+    <div ref={rootRef} className="scroll-mt-2 py-0.5">
       <button
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
@@ -88,12 +119,13 @@ export function SectionAccordion({
       >
         <div className="overflow-hidden">
           <div className="flex flex-col gap-px pt-0.5 pb-2">
-            {section.lessons.map((lesson, index) => {
+            {visibleLessons.map((lesson, index) => {
               const isActive = lesson.id === activeLessonId;
 
               return (
                 <div
                   key={lesson.id}
+                  data-lesson-id={lesson.id}
                   className={cn(
                     "group flex items-center gap-1 rounded-xl pr-2.5 pl-1.5 transition-colors",
                     isActive ? "bg-secondary" : "hover:bg-secondary/60",

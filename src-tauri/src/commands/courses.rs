@@ -127,14 +127,19 @@ pub fn delete_custom_category(state: tauri::State<'_, DbState>, name: String) ->
     db::delete_custom_category(&conn, &name).map_err(|e| e.to_string())
 }
 
+/// Async so it runs off the main thread; the database lock is held only while
+/// rows are read, not while they're matched and ranked.
 #[tauri::command]
-pub fn search_content(
+pub async fn search_content(
     state: tauri::State<'_, DbState>,
     query: String,
-) -> Result<Vec<db::SearchResult>, String> {
+) -> Result<Vec<crate::search::SearchResult>, String> {
     if query.trim().is_empty() {
         return Ok(vec![]);
     }
-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    db::search_content(&conn, &query).map_err(|e| e.to_string())
+    let library = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        crate::search::load(&conn).map_err(|e| e.to_string())?
+    };
+    Ok(crate::search::rank(&library, &query))
 }

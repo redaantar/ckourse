@@ -12,6 +12,7 @@ export type {
   NoteWithCourse,
   FavoriteLesson,
   SearchResult,
+  SearchResultKind,
 } from "./course";
 
 export type {

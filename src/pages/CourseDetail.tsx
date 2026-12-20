@@ -27,6 +27,8 @@ import { CourseEditPanel } from "@/components/course-detail/CourseEditPanel";
 import { CourseCelebration } from "@/components/course-detail/CourseCelebration";
 import { PdfViewer } from "@/components/course-detail/PdfViewer";
 import { ResourceList } from "@/components/course-detail/ResourceList";
+import { SearchInput } from "@/components/ui/search-input";
+import { matchesWords, queryWords } from "@/lib/search";
 import { EASE_OUT, SPRING_SMOOTH } from "@/lib/constants";
 import { formatDuration } from "@/lib/format";
 import type { Note, Course, CourseDetail as CourseDetailData, Lesson, Resource, Subtitle } from "@/types";
@@ -56,6 +58,9 @@ interface CourseDetailProps {
   className?: string;
 }
 
+/** Show the curriculum's filter box once a course has more lessons than fit at a glance. */
+const LESSON_FILTER_THRESHOLD = 12;
+
 /** Remote resources (`srv:` / `gdrive:`) have no local path the OS could open. */
 function isRemotePath(path: string): boolean {
   return path.startsWith("srv:") || path.startsWith("gdrive:");
@@ -63,14 +68,22 @@ function isRemotePath(path: string): boolean {
 
 export function CourseDetail({ className }: CourseDetailProps) {
   const { courseId } = useParams<{ courseId: string }>();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const numericId = Number(courseId);
   const isValidId = courseId != null && !isNaN(numericId) && numericId > 0;
   const lessonParam = searchParams.get("lesson");
   const fromParam = searchParams.get("from") || "/";
   const seekParam = searchParams.get("t");
+  const sectionParam = searchParams.get("section");
+  const resourceParam = searchParams.get("resource");
   const location = useLocation();
+  // Dropping consumed params is a navigation too, but not a new arrival:
+  // keep the previous key so effects keyed on it don't run again.
+  const navKeyRef = useRef(location.key);
+  if (!(location.state as { paramsConsumed?: boolean } | null)?.paramsConsumed) {
+    navKeyRef.current = location.key;
+  }
 
   const [course, setCourse] = useState<Course | null>(null);
   const [courseData, setCourseData] = useState<CourseDetailData | null>(null);
@@ -115,6 +128,20 @@ export function CourseDetail({ className }: CourseDetailProps) {
     }
     reload();
   }, [isVisible, reload]);
+
+  // One-shot params (open this file, reveal that section) are dropped once
+  // handled, so returning to this URL later doesn't act on them again.
+  const consumeParams = useCallback(
+    (...names: string[]) =>
+      setSearchParams(
+        (params) => {
+          names.forEach((n) => params.delete(n));
+          return params;
+        },
+        { replace: true, state: { paramsConsumed: true } },
+      ),
+    [setSearchParams],
+  );
 
   if (loading) {
     return (
@@ -184,7 +211,10 @@ export function CourseDetail({ className }: CourseDetailProps) {
       courseData={courseData}
       initialLessonId={lessonParam ? Number(lessonParam) : undefined}
       initialSeek={seekParam ? Number(seekParam) : undefined}
-      navKey={location.key}
+      initialSectionId={sectionParam ? Number(sectionParam) : undefined}
+      initialResourceId={resourceParam ? Number(resourceParam) : undefined}
+      navKey={navKeyRef.current}
+      onConsumeParams={consumeParams}
       backTo={fromParam}
       isVisible={isVisible}
       onDataChange={reload}
@@ -203,7 +233,10 @@ function CourseDetailInner({
   courseData,
   initialLessonId,
   initialSeek,
+  initialSectionId,
+  initialResourceId,
   navKey,
+  onConsumeParams,
   backTo,
   isVisible,
   onDataChange,
@@ -216,8 +249,14 @@ function CourseDetailInner({
   initialLessonId?: number;
   /** Seconds into the lesson to start at (?t=), e.g. from a note's timestamp */
   initialSeek?: number;
+  /** Section to open and scroll to (?section=), e.g. from search */
+  initialSectionId?: number;
+  /** File to open on arrival (?resource=), e.g. from search */
+  initialResourceId?: number;
   /** Changes on every navigation, so revisiting the same link re-applies it */
   navKey: string;
+  /** Removes one-shot query params from the URL once they've been acted on. */
+  onConsumeParams: (...names: string[]) => void;
   backTo: string;
   isVisible: boolean;
   onDataChange: () => Promise<void>;
@@ -247,6 +286,7 @@ function CourseDetailInner({
   }, [initialLessonId, navKey]);
 
   const activeLesson = allLessons.find((l) => l.id === activeLessonId) ?? allLessons[0];
+
   const [subtitles, setSubtitles] = useState<Subtitle[]>([]);
   const [mounted, setMounted] = useState(false);
   const [activeTab, setActiveTab] = useState<"resources" | "notes">("notes");
@@ -263,6 +303,35 @@ function CourseDetailInner({
   const [showEditor, setShowEditor] = useState(false);
   const [autoPlay, setAutoPlay] = useState(false);
   const [curriculumOpen, setCurriculumOpen] = useState(true);
+  const [lessonFilter, setLessonFilter] = useState("");
+
+  // Arriving at a section or lesson (from search, favorites, notes): open it in
+  // the curriculum and scroll it into view. Keyed by navKey so a repeat visit
+  // reveals it again.
+  const [reveal, setReveal] = useState<{ sectionId: number; lessonId?: number; key: string } | null>(null);
+  // Once shown, forget it, so a section the filter removes and brings back
+  // doesn't reveal itself again on remount.
+  const clearReveal = useCallback(() => setReveal(null), []);
+  useEffect(() => {
+    const lessonId =
+      initialLessonId && allLessons.some((l) => l.id === initialLessonId) ? initialLessonId : undefined;
+    const sectionId =
+      initialSectionId ??
+      (lessonId != null ? courseData.sections.find((s) => s.lessons.some((l) => l.id === lessonId))?.id : undefined);
+    if (initialSectionId != null) onConsumeParams("section");
+    const section = courseData.sections.find((s) => s.id === sectionId);
+    if (!section) return;
+    const lesson = initialSectionId == null ? section.lessons.find((l) => l.id === lessonId) : undefined;
+    setReveal({ sectionId: section.id, lessonId: lesson?.id, key: navKey });
+    setCurriculumOpen(true);
+    // Clear the filter only if it would hide what we're revealing
+    setLessonFilter((filter) => {
+      const words = queryWords(filter);
+      const visible =
+        matchesWords(words, section.title) || (lesson != null && matchesWords(words, lesson.title));
+      return visible ? filter : "";
+    });
+  }, [initialLessonId, initialSectionId, navKey]);
   const [videoTime, setVideoTime] = useState(0);
   const videoTimeRef = useRef(0);
   const videoPlayerRef = useRef<VideoPlayerHandle>(null);
@@ -638,6 +707,28 @@ function CourseDetailInner({
     }
   };
 
+  // Arriving at a file (from search): show it in the Resources tab and open it.
+  useEffect(() => {
+    if (initialResourceId == null) return;
+    onConsumeParams("resource");
+    const resource = courseData.resources.find((r) => r.id === initialResourceId);
+    if (!resource) return;
+    setActiveTab("resources");
+    handleOpenResource(resource);
+  }, [initialResourceId, navKey]);
+
+  // The curriculum, narrowed by the filter box: a section whose name matches
+  // keeps all its lessons; otherwise only its matching lessons remain.
+  const filterWords = queryWords(lessonFilter);
+  const filtering = filterWords.length > 0;
+  const visibleSections = filtering
+    ? courseData.sections.flatMap((section) => {
+        if (matchesWords(filterWords, section.title)) return [{ section, lessons: section.lessons }];
+        const lessons = section.lessons.filter((l) => matchesWords(filterWords, l.title));
+        return lessons.length > 0 ? [{ section, lessons }] : [];
+      })
+    : courseData.sections.map((section) => ({ section, lessons: section.lessons }));
+
   const activeIndex = activeLesson ? allLessons.findIndex((l) => l.id === activeLesson.id) : -1;
   const hasNext = activeIndex >= 0 && activeIndex < allLessons.length - 1;
   const upcoming = hasNext ? allLessons[activeIndex + 1] : null;
@@ -875,17 +966,32 @@ function CourseDetailInner({
                 </p>
               </div>
             </div>
+            {allLessons.length > LESSON_FILTER_THRESHOLD && (
+              <div className="px-4 pb-3">
+                <SearchInput value={lessonFilter} onChange={setLessonFilter} placeholder="Filter lessons..." />
+              </div>
+            )}
             <div className="flex-1 overflow-y-auto px-2 pb-6">
-              {courseData.sections.map((section) => (
+              {visibleSections.map(({ section, lessons }) => (
                 <SectionAccordion
                   key={section.id}
                   section={section}
+                  visibleLessons={lessons}
+                  forceOpen={filtering}
+                  revealKey={reveal?.sectionId === section.id ? reveal.key : undefined}
+                  revealLessonId={reveal?.sectionId === section.id ? reveal.lessonId : undefined}
+                  onRevealed={clearReveal}
                   activeLessonId={activeLesson?.id}
                   onSelectLesson={handleSelectLesson}
                   onToggleComplete={handleToggleComplete}
                   onToggleFavorite={handleToggleFavorite}
                 />
               ))}
+              {filtering && visibleSections.length === 0 && (
+                <p className="px-3 py-6 text-center font-sans text-[13px] text-muted-foreground">
+                  No lessons match "{lessonFilter.trim()}"
+                </p>
+              )}
             </div>
           </div>
         </div>

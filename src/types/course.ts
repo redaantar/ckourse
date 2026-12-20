@@ -88,13 +88,24 @@ export interface NoteWithCourse {
   videoPath: string;
 }
 
+export type SearchResultKind = "course" | "section" | "lesson" | "resource" | "note";
+
 export interface SearchResult {
-  kind: "course" | "lesson";
+  kind: SearchResultKind;
+  /** The matched item's own name (for a note, its lesson's title). */
+  title: string;
   courseId: number;
   courseTitle: string;
   accentColor: string;
+  sectionId: number | null;
+  sectionTitle: string | null;
+  /** `null` for courses, sections, course-level files and notes whose lesson is gone. */
   lessonId: number | null;
   lessonTitle: string | null;
+  resourceId: number | null;
+  resourceType: string | null;
+  /** For notes: the text around the match. */
+  snippet: string | null;
 }
 
 export interface FavoriteLesson {

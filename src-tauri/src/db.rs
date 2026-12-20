@@ -103,17 +103,6 @@ pub struct NoteWithCourse {
 
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct SearchResult {
-    pub kind: String, // "course" | "lesson"
-    pub course_id: i64,
-    pub course_title: String,
-    pub accent_color: String,
-    pub lesson_id: Option<i64>,
-    pub lesson_title: Option<String>,
-}
-
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
 pub struct Subtitle {
     pub id: i64,
     pub lesson_id: i64,
@@ -1472,58 +1461,6 @@ pub fn get_library_stats(conn: &Connection, db_path: &str) -> SqlResult<LibraryS
         total_favorites,
         db_path: db_path.to_string(),
     })
-}
-
-pub fn search_content(conn: &Connection, query: &str) -> SqlResult<Vec<SearchResult>> {
-    let pattern = format!("%{}%", query.to_lowercase());
-    let mut results: Vec<SearchResult> = Vec::new();
-
-    // Search courses
-    let mut stmt = conn.prepare(
-        "SELECT id, title, accent_color FROM courses
-         WHERE LOWER(title) LIKE ?1
-         ORDER BY updated_at DESC
-         LIMIT 5",
-    )?;
-    let course_rows = stmt.query_map(params![pattern], |row| {
-        Ok(SearchResult {
-            kind: "course".to_string(),
-            course_id: row.get(0)?,
-            course_title: row.get(1)?,
-            accent_color: row.get(2)?,
-            lesson_id: None,
-            lesson_title: None,
-        })
-    })?;
-    for r in course_rows {
-        results.push(r?);
-    }
-
-    // Search lessons
-    let mut stmt = conn.prepare(
-        "SELECT l.id, l.title, s.course_id, c.title, c.accent_color
-         FROM lessons l
-         JOIN sections s ON l.section_id = s.id
-         JOIN courses c ON s.course_id = c.id
-         WHERE LOWER(l.title) LIKE ?1
-         ORDER BY c.updated_at DESC
-         LIMIT 10",
-    )?;
-    let lesson_rows = stmt.query_map(params![pattern], |row| {
-        Ok(SearchResult {
-            kind: "lesson".to_string(),
-            lesson_id: Some(row.get(0)?),
-            lesson_title: Some(row.get(1)?),
-            course_id: row.get(2)?,
-            course_title: row.get(3)?,
-            accent_color: row.get(4)?,
-        })
-    })?;
-    for r in lesson_rows {
-        results.push(r?);
-    }
-
-    Ok(results)
 }
 
 // =====================================================================

@@ -7,6 +7,7 @@ import {
 } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 import { SearchInput } from "@/components/ui/search-input";
+import { matchesWords, queryWords } from "@/lib/search";
 import type { CourseDetail, Lesson, Resource } from "@/types";
 
 /** Show the search box once a course has more files than fit at a glance. */
@@ -18,6 +19,11 @@ const resourceIcons: Record<string, React.ElementType> = {
   text: FileText,
   link: LinkSimple,
 };
+
+/** The icon for a resource type ("pdf", "document"…). */
+export function resourceIcon(type: string | null | undefined): React.ElementType {
+  return (type && resourceIcons[type]) || File;
+}
 
 interface ResourceGroup {
   title: string;
@@ -43,11 +49,9 @@ export function ResourceList({ courseData, activeLesson, onOpen, className }: Re
     ? courseData.resources.filter((r) => r.lessonId === activeLesson.id)
     : [];
 
-  const needle = query.trim().toLowerCase();
+  const words = queryWords(query);
   const matches = (resource: Resource, lesson?: Lesson) =>
-    !needle ||
-    resource.title.toLowerCase().includes(needle) ||
-    !!lesson?.title.toLowerCase().includes(needle);
+    matchesWords(words, resource.title) || (!!lesson && matchesWords(words, lesson.title));
 
   const groups: ResourceGroup[] = [
     {
@@ -126,7 +130,7 @@ interface ResourceRowProps {
 }
 
 function ResourceRow({ resource, lesson, active, onOpen }: ResourceRowProps) {
-  const Icon = resourceIcons[resource.type] || File;
+  const Icon = resourceIcon(resource.type);
   return (
     <button
       type="button"
