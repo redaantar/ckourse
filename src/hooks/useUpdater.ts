@@ -112,12 +112,17 @@ export function useUpdater(): UpdaterApi {
 
 export function useStartupUpdateCheck(api: UpdaterApi) {
   const ranRef = useRef(false);
+  // `check` is stable (useCallback with no deps); depending on the whole `api`
+  // object would re-run this effect on every render and cancel the timer.
+  const { check: runCheck } = api;
   useEffect(() => {
     if (ranRef.current) return;
-    ranRef.current = true;
     const timer = setTimeout(() => {
-      api.check({ silent: true }).catch(() => {});
+      // Mark as done only once the check actually fires, so a cleanup
+      // (StrictMode double-mount, early re-render) can't skip it.
+      ranRef.current = true;
+      runCheck({ silent: true }).catch(() => {});
     }, 1500);
     return () => clearTimeout(timer);
-  }, [api]);
+  }, [runCheck]);
 }

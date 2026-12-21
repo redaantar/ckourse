@@ -238,7 +238,7 @@ async fn fetch_meta(
     }
 
     let content_type = raw_mime
-        .filter(|m| m.starts_with("video/"))
+        .filter(|m| m.starts_with("video/") || m.starts_with("audio/"))
         .unwrap_or_else(|| "video/mp4".to_string());
     Ok((total, content_type))
 }

@@ -321,8 +321,8 @@ pub fn make_uri(server_id: &str, path: &str) -> String {
     format!("{URI_PREFIX}{server_id}:{path}")
 }
 
-/// Content type for the `<video>` element, from the file extension. Remote
-/// listings rarely carry a usable MIME type, and WKWebView needs a plausible one.
+/// Content type for `<video>` / `<audio>` elements, from the file extension.
+/// Remote listings rarely carry a usable MIME type, and WKWebView needs a plausible one.
 pub fn guess_mime(name: &str) -> &'static str {
     match name
         .rsplit_once('.')
@@ -330,11 +330,26 @@ pub fn guess_mime(name: &str) -> &'static str {
         .unwrap_or_default()
         .as_str()
     {
-        "mp4" | "m4v" => "video/mp4",
+        // Video
+        "mp4" | "m4v" | "f4v" => "video/mp4",
         "mov" => "video/quicktime",
         "webm" => "video/webm",
         "mkv" => "video/x-matroska",
-        "ogg" | "ogv" => "video/ogg",
+        "ogv" => "video/ogg",
+        "3gp" => "video/3gpp",
+        "avi" => "video/x-msvideo",
+        "flv" => "video/x-flv",
+        "wmv" => "video/x-ms-wmv",
+        "ts" | "mts" | "m2ts" => "video/mp2t",
+        "mpeg" | "mpg" | "vob" => "video/mpeg",
+        // Audio
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
         _ => "video/mp4",
     }
 }

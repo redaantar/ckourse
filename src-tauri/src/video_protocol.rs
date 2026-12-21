@@ -150,12 +150,59 @@ fn guess_mime(path: &Path) -> &'static str {
         .map(|s| s.to_lowercase())
         .as_deref()
     {
-        Some("mp4") | Some("m4v") => "video/mp4",
+        // Video
+        Some("mp4") | Some("m4v") | Some("f4v") => "video/mp4",
         Some("mov") => "video/quicktime",
         Some("webm") => "video/webm",
         Some("mkv") => "video/x-matroska",
-        Some("ogg") | Some("ogv") => "video/ogg",
+        Some("ogv") => "video/ogg",
+        Some("3gp") => "video/3gpp",
+        Some("avi") => "video/x-msvideo",
+        Some("flv") => "video/x-flv",
+        Some("wmv") => "video/x-ms-wmv",
+        Some("ts") | Some("mts") | Some("m2ts") => "video/mp2t",
+        Some("mpeg") | Some("mpg") | Some("vob") => "video/mpeg",
+        // Audio
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
+        Some("aac") => "audio/aac",
+        Some("ogg") | Some("oga") => "audio/ogg",
+        Some("opus") => "audio/opus",
+        Some("flac") => "audio/flac",
+        Some("wav") => "audio/wav",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guess_mime_covers_video_and_audio_extensions() {
+        assert_eq!(guess_mime(Path::new("a.mp4")), "video/mp4");
+        assert_eq!(guess_mime(Path::new("a.f4v")), "video/mp4");
+        assert_eq!(guess_mime(Path::new("a.ogv")), "video/ogg");
+        assert_eq!(guess_mime(Path::new("a.3gp")), "video/3gpp");
+        assert_eq!(guess_mime(Path::new("a.m2ts")), "video/mp2t");
+        assert_eq!(guess_mime(Path::new("a.mts")), "video/mp2t");
+        assert_eq!(guess_mime(Path::new("a.mp3")), "audio/mpeg");
+        assert_eq!(guess_mime(Path::new("a.m4a")), "audio/mp4");
+        assert_eq!(guess_mime(Path::new("a.aac")), "audio/aac");
+        assert_eq!(guess_mime(Path::new("a.ogg")), "audio/ogg");
+        assert_eq!(guess_mime(Path::new("a.oga")), "audio/ogg");
+        assert_eq!(guess_mime(Path::new("a.opus")), "audio/opus");
+        assert_eq!(guess_mime(Path::new("a.flac")), "audio/flac");
+        assert_eq!(guess_mime(Path::new("a.wav")), "audio/wav");
+        assert_eq!(guess_mime(Path::new("a.bin")), "application/octet-stream");
+
+        // Remote MIME mapping stays in sync for video and audio extensions
+        assert_eq!(crate::remote::guess_mime("a.f4v"), "video/mp4");
+        assert_eq!(crate::remote::guess_mime("a.3gp"), "video/3gpp");
+        assert_eq!(crate::remote::guess_mime("a.m2ts"), "video/mp2t");
+        assert_eq!(crate::remote::guess_mime("a.mp3"), "audio/mpeg");
+        assert_eq!(crate::remote::guess_mime("a.opus"), "audio/opus");
+        assert_eq!(crate::remote::guess_mime("a.flac"), "audio/flac");
     }
 }
 
