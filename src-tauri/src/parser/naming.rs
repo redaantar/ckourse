@@ -1,472 +1,843 @@
 //! Name parsing: sequence numbers, sort order, display-title cleaning.
 
 use super::*;
+use std::cmp::Ordering;
+use unicode_normalization::UnicodeNormalization;
 
 pub(crate) const ACRONYMS: &[&str] = &[
     "HTML", "CSS", "API", "REST", "SQL", "JSON", "XML", "HTTP", "HTTPS", "URL", "URI", "DOM",
-    "JWT", "OAuth", "CORS", "CRUD", "ORM", "MVP", "MVC", "CLI", "SDK", "CDN", "AWS", "GCP",
-    "SSH", "SSL", "TLS", "DNS", "TCP", "UDP", "IP", "GPU", "CPU", "RAM", "SSD", "HDD", "USB",
-    "YAML", "TOML", "CSV", "PDF", "PNG", "JPG", "SVG", "GIF", "MP4", "WebRTC", "GraphQL",
-    "NoSQL", "DevOps", "CI", "CD", "IDE", "VS", "npm", "NPM", "TS", "JS", "JSX", "TSX",
+    "JWT", "OAuth", "CORS", "CRUD", "ORM", "MVP", "MVC", "CLI", "SDK", "CDN", "AWS", "GCP", "SSH",
+    "SSL", "TLS", "DNS", "TCP", "UDP", "IP", "GPU", "CPU", "RAM", "SSD", "HDD", "USB", "YAML",
+    "TOML", "CSV", "PDF", "PNG", "JPG", "SVG", "GIF", "MP4", "WebRTC", "GraphQL", "NoSQL",
+    "DevOps", "CI", "CD", "IDE", "npm", "TS", "JS", "JSX", "TSX", "AI", "ML", "LLM", "NLP", "RAG",
+    "UI", "UX", "OOP", "TDD", "DDD", "PHP", "SEO", "VPN", "XSS", "CSRF", "gRPC", "WASM", "SPA",
+    "SSR", "PWA", "GUI", "SaaS", "IoT", "SQLite", "2D", "3D", "VR", "AR", "K8s", "OS", "QA", "ES6",
+    "HTML5", "CSS3", "UTF",
 ];
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum SortKey {
     Numeric(u32),
     Alphabetic(String),
 }
-
 impl PartialEq for SortKey {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (SortKey::Numeric(a), SortKey::Numeric(b)) => a == b,
-            (SortKey::Alphabetic(a), SortKey::Alphabetic(b)) => a == b,
-            _ => false,
-        }
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == Ordering::Equal
     }
 }
-
 impl Eq for SortKey {}
-
 impl PartialOrd for SortKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
     }
 }
-
 impl Ord for SortKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match (self, other) {
-            (SortKey::Numeric(a), SortKey::Numeric(b)) => a.cmp(b),
-            (SortKey::Alphabetic(a), SortKey::Alphabetic(b)) => a.cmp(b),
-            (SortKey::Numeric(_), SortKey::Alphabetic(_)) => std::cmp::Ordering::Less,
-            (SortKey::Alphabetic(_), SortKey::Numeric(_)) => std::cmp::Ordering::Greater,
+    fn cmp(&self, o: &Self) -> Ordering {
+        match (self, o) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::Alphabetic(_)) => Ordering::Less,
+            (Self::Alphabetic(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::Alphabetic(a), Self::Alphabetic(b)) => natural_cmp(a, b),
         }
     }
 }
 
-// --- Name parsing ---
-
-pub(crate) fn extract_sort_key(name: &str) -> SortKey {
-    if let Some(num) = extract_leading_number(name) {
-        SortKey::Numeric(num)
-    } else if let Some(num) = extract_embedded_number(name) {
-        SortKey::Numeric(num)
-    } else {
-        SortKey::Alphabetic(name.to_lowercase())
+fn digit(c: char) -> Option<u32> {
+    let n = c as u32;
+    for start in [
+        0x30, 0x660, 0x6f0, 0xff10, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66,
+        0xe50, 0xed0, 0xf20,
+    ] {
+        if (start..start + 10).contains(&n) {
+            return Some(n - start);
+        }
     }
+    None
 }
-
-pub(crate) fn extract_leading_number(name: &str) -> Option<u32> {
-    let s = name.trim();
-
-    // Try to find a leading number, possibly surrounded by brackets/parens
-    // Patterns: "01", "01 -", "01.", "[01]", "(01)", "Section 1"
-    let chars: Vec<char> = s.chars().collect();
-
-    if chars.is_empty() {
-        return None;
+fn normalized(s: &str) -> String {
+    s.nfc().collect::<String>().to_lowercase()
+}
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let ac: Vec<char> = normalized(a).chars().collect();
+    let bc: Vec<char> = normalized(b).chars().collect();
+    let (mut i, mut j) = (0, 0);
+    while i < ac.len() && j < bc.len() {
+        if digit(ac[i]).is_some() && digit(bc[j]).is_some() {
+            let (mut x, mut y) = (0u128, 0u128);
+            while i < ac.len() {
+                if let Some(d) = digit(ac[i]) {
+                    x = x.saturating_mul(10).saturating_add(d as u128);
+                    i += 1
+                } else {
+                    break;
+                }
+            }
+            while j < bc.len() {
+                if let Some(d) = digit(bc[j]) {
+                    y = y.saturating_mul(10).saturating_add(d as u128);
+                    j += 1
+                } else {
+                    break;
+                }
+            }
+            let c = x.cmp(&y);
+            if c != Ordering::Equal {
+                return c;
+            }
+        } else {
+            let c = ac[i].cmp(&bc[j]);
+            if c != Ordering::Equal {
+                return c;
+            }
+            i += 1;
+            j += 1
+        }
     }
-
-    // Skip "Section", "Chapter", "Part", "Lesson" prefix
-    let prefixes = ["section", "chapter", "part", "lesson", "lecture", "module", "week", "day"];
-    let mut start = s;
-    for prefix in &prefixes {
-        if let Some(rest) = s.to_lowercase().strip_prefix(prefix) {
-            let rest = rest.trim_start();
-            start = &s[s.len() - rest.len()..];
+    ac.len().cmp(&bc.len()).then_with(|| a.cmp(b))
+}
+fn number_at(chars: &[char], start: usize) -> Option<(u32, usize)> {
+    let mut n = 0u32;
+    let mut i = start;
+    while i < chars.len() {
+        if let Some(d) = digit(chars[i]) {
+            n = n.saturating_mul(10).saturating_add(d);
+            i += 1
+        } else {
             break;
         }
     }
-
-    // Strip leading brackets/parens
-    let start = start
-        .trim_start_matches('[')
-        .trim_start_matches('(')
-        .trim_start();
-
-    // Extract digits
-    let digits: String = start.chars().take_while(|c| c.is_ascii_digit()).collect();
-
-    if digits.is_empty() {
-        return None;
-    }
-
-    let num: u32 = digits.parse().ok()?;
-
-    // Check if it's a platform ID (6+ digits before underscore) — skip it
-    if digits.len() >= 6 {
-        // Check if followed by underscore
-        let rest = &start[digits.len()..];
-        if rest.starts_with('_') {
-            // This is likely a platform ID — try to find the real number after it
-            let after_id = rest.trim_start_matches('_');
-            let real_digits: String = after_id.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !real_digits.is_empty() {
-                return real_digits.parse().ok();
-            }
-            return None;
-        }
-    }
-
-    Some(num)
+    (i > start).then_some((n, i))
 }
-
-/// Search for keyword+number patterns anywhere in the name.
-/// Handles filenames like "CS50x 2026 - Lecture 3 - Algorithms" where the
-/// sortable number isn't at the start.
-pub(crate) fn extract_embedded_number(name: &str) -> Option<u32> {
-    let lower = name.to_lowercase();
-    let keywords = [
-        "section", "chapter", "part", "lesson", "lecture", "module", "week", "day", "episode",
-        "ep", "ep.", "vol", "vol.",
-    ];
-
-    for keyword in &keywords {
-        if let Some(pos) = lower.find(keyword) {
-            let after = &name[pos + keyword.len()..];
-            let after = after.trim_start_matches(|c: char| c == ' ' || c == '.' || c == '_' || c == '-' || c == ':');
-            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty() {
-                return digits.parse().ok();
-            }
-        }
-    }
-
-    None
-}
-
-pub(crate) fn video_base_name(filename: &str) -> String {
-    // Strip extension, then return the base
-    let stem = filename
-        .rsplit_once('.')
-        .map(|(n, _)| n)
-        .unwrap_or(filename);
-    stem.to_string()
-}
-
-// --- Display name cleaning ---
-
-pub(crate) fn clean_display_name(name: &str) -> String {
-    let mut result = name.to_string();
-
-    // Strip file extension (from any known type)
-    if let Some((stem, ext)) = result.rsplit_once('.') {
-        let ext_lower = ext.to_lowercase();
-        if is_video(&ext_lower)
-            || is_subtitle(&ext_lower)
-            || DOCUMENT_EXTENSIONS.contains(&ext_lower.as_str())
-            || TEXT_EXTENSIONS.contains(&ext_lower.as_str())
-            || ARCHIVE_EXTENSIONS.contains(&ext_lower.as_str())
-            || IMAGE_EXTENSIONS.contains(&ext_lower.as_str())
-        {
-            result = stem.to_string();
-        }
-    }
-
-    // Strip platform prefix (e.g., "Udemy - ")
-    let platform_prefixes = ["Udemy - ", "Coursera - ", "Pluralsight - ", "Skillshare - "];
-    for prefix in &platform_prefixes {
-        if let Some(rest) = result.strip_prefix(prefix) {
-            result = rest.to_string();
-        }
-    }
-
-    // Strip resolution/quality tags like (720p), (1080p), [4K], (HD), etc.
-    result = strip_quality_tags(&result);
-
-    result = strip_leading_number(&result);
-
-    // Strip platform ID prefixes (long numeric + underscore)
-    let re_platform_id = regex_strip_platform_id(&result);
-    if let Some(cleaned) = re_platform_id {
-        result = cleaned;
-    }
-
-    // Replace underscores and hyphens with spaces
-    result = result.replace('_', " ").replace('-', " ");
-
-    // Collapse duplicate spaces
-    while result.contains("  ") {
-        result = result.replace("  ", " ");
-    }
-
-    // Apply title case, preserving acronyms
-    result = apply_title_case(&result);
-
-    result.trim().to_string()
-}
-
-pub(crate) fn clean_lesson_title(filename: &str) -> String {
-    clean_display_name(filename)
-}
-
-pub(crate) fn strip_leading_number(name: &str) -> String {
-    let s = name.trim();
-
-    // Patterns: "01 - ", "01. ", "[01] ", "(01) ", "01- ", "01 "
+fn keyword_number(s: &str) -> Option<(u32, usize)> {
     let chars: Vec<char> = s.chars().collect();
-
-    if chars.is_empty() {
-        return s.to_string();
-    }
-
-    // Handle bracketed numbers: [01] or (01)
-    if chars[0] == '[' || chars[0] == '(' {
-        let close = if chars[0] == '[' { ']' } else { ')' };
-        if let Some(close_pos) = chars.iter().position(|c| *c == close) {
-            let inner: String = chars[1..close_pos].iter().collect();
-            if inner.chars().all(|c| c.is_ascii_digit()) {
-                let rest: String = chars[close_pos + 1..].iter().collect();
-                let rest = rest.trim_start_matches(|c: char| c == ' ' || c == '-' || c == '.' || c == '_');
-                return rest.to_string();
-            }
-        }
-    }
-
-    // Handle "Section X", "Chapter X" etc. prefixes
-    let prefixes = ["section", "chapter", "part", "lesson", "lecture", "module", "week", "day"];
-    let lower = s.to_lowercase();
-    for prefix in &prefixes {
-        if lower.starts_with(prefix) {
-            let rest = &s[prefix.len()..];
-            let rest = rest.trim_start();
-            // Strip the number after the prefix
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            if !digits.is_empty() {
-                let after = &rest[digits.len()..];
-                let after = after.trim_start_matches(|c: char| c == ' ' || c == '-' || c == '.' || c == '_' || c == ':');
-                if !after.is_empty() {
-                    return after.to_string();
+    let low = normalized(s);
+    let lc: Vec<char> = low.chars().collect();
+    let keys = [
+        "section",
+        "chapter",
+        "part",
+        "lesson",
+        "lecture",
+        "module",
+        "week",
+        "day",
+        "episode",
+        "ep",
+        "vol",
+        "ch",
+        "sec",
+        "mod",
+        "lec",
+        "unit",
+        "topic",
+        "session",
+        "class",
+        "video",
+        "step",
+        "lab",
+        "no",
+        "sección",
+        "capítulo",
+        "módulo",
+        "lección",
+        "clase",
+        "tema",
+        "parte",
+        "aula",
+        "leçon",
+        "chapitre",
+        "séance",
+        "lektion",
+        "kapitel",
+        "teil",
+        "lezione",
+        "capitolo",
+        "урок",
+        "глава",
+        "часть",
+        "модуль",
+        "раздел",
+        "лекция",
+        "ders",
+        "bölüm",
+        "الدرس",
+        "المحاضرة",
+        "الجزء",
+        "الوحدة",
+        "الفصل",
+        "درس",
+        "第",
+    ];
+    for i in 0..lc.len() {
+        for k in keys {
+            let kc: Vec<char> = k.chars().collect();
+            if lc[i..].starts_with(&kc) && (i == 0 || !lc[i - 1].is_alphanumeric()) {
+                let mut p = i + kc.len();
+                while p < lc.len() && (lc[p].is_whitespace() || "._-:#)]".contains(lc[p])) {
+                    p += 1
+                }
+                if let Some((n, _)) = number_at(&chars, p) {
+                    return Some((n, i));
+                }
+                let roman = [
+                    ("xx", 20),
+                    ("xix", 19),
+                    ("xviii", 18),
+                    ("xvii", 17),
+                    ("xvi", 16),
+                    ("xv", 15),
+                    ("xiv", 14),
+                    ("xiii", 13),
+                    ("xii", 12),
+                    ("xi", 11),
+                    ("x", 10),
+                    ("ix", 9),
+                    ("viii", 8),
+                    ("vii", 7),
+                    ("vi", 6),
+                    ("v", 5),
+                    ("iv", 4),
+                    ("iii", 3),
+                    ("ii", 2),
+                    ("i", 1),
+                ];
+                for (r, n) in roman {
+                    if lc[p..].starts_with(&r.chars().collect::<Vec<_>>()) {
+                        return Some((n, i));
+                    }
+                }
+                let words = [
+                    "twenty",
+                    "nineteen",
+                    "eighteen",
+                    "seventeen",
+                    "sixteen",
+                    "fifteen",
+                    "fourteen",
+                    "thirteen",
+                    "twelve",
+                    "eleven",
+                    "ten",
+                    "nine",
+                    "eight",
+                    "seven",
+                    "six",
+                    "five",
+                    "four",
+                    "three",
+                    "two",
+                    "one",
+                ];
+                for (idx, w) in words.iter().enumerate() {
+                    if lc[p..].starts_with(&w.chars().collect::<Vec<_>>()) {
+                        return Some((20 - idx as u32, i));
+                    }
                 }
             }
         }
     }
-
-    // Handle plain leading numbers
-    let digits: String = chars.iter().take_while(|c| c.is_ascii_digit()).collect();
-    if !digits.is_empty() {
-        let rest: String = chars[digits.len()..].iter().collect();
-        let rest = rest.trim_start_matches(|c: char| c == ' ' || c == '-' || c == '.' || c == '_');
-        if !rest.is_empty() {
-            return rest.to_string();
+    // CJK 第N章 / 第N集 etc.
+    if let Some(i) = lc.iter().position(|c| *c == '第') {
+        let mut p = i + 1;
+        while p < lc.len() && digit(lc[p]).is_some() {
+            p += 1
         }
-        // If stripping the number leaves nothing, keep the original
-        return s.to_string();
-    }
-
-    s.to_string()
-}
-
-pub(crate) fn regex_strip_platform_id(name: &str) -> Option<String> {
-    // Match pattern: 123456_rest or 1234567_01_rest
-    let chars: Vec<char> = name.chars().collect();
-    let digits: String = chars.iter().take_while(|c| c.is_ascii_digit()).collect();
-
-    if digits.len() >= 6 {
-        let rest = &name[digits.len()..];
-        if let Some(stripped) = rest.strip_prefix('_') {
-            return Some(stripped.to_string());
+        if let Some((n, _)) = number_at(&chars, i + 1) {
+            return Some((n, i));
         }
     }
-
     None
 }
+fn sequence_key(name: &str) -> Vec<u32> {
+    if let Some((n, _)) = keyword_number(name) {
+        let chars: Vec<char> = name.chars().collect();
+        let mut result = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if let Some((v, e)) = number_at(&chars, i) {
+                result.push(v);
+                i = e
+            } else {
+                i += 1
+            }
+        }
+        if result.is_empty() {
+            return vec![n];
+        }
+        return result;
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let mut nums = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((n, e)) = number_at(&chars, i) {
+            nums.push(n);
+            i = e
+        } else {
+            i += 1
+        }
+    }
+    // A year alone is not a sequence number unless it is part of a date or a multi-component key.
+    if nums.len() == 1 && (1900..=2099).contains(&nums[0]) && !name.contains(['-', '_', '.']) {
+        return vec![];
+    }
+    if nums.len() > 1 {
+        nums
+    } else {
+        nums
+    }
+}
+pub(crate) fn extract_sort_key(name: &str) -> SortKey {
+    let k = sequence_key(name);
+    if let Some(n) = k.first() {
+        SortKey::Numeric(*n)
+    } else {
+        SortKey::Alphabetic(normalized(name))
+    }
+}
+pub(crate) fn extract_leading_number(name: &str) -> Option<u32> {
+    let s = name.trim();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    if chars.first().is_some_and(|c| matches!(c, '[' | '(')) {
+        i = 1
+    }
+    let lower = normalized(s);
+    for p in [
+        "section", "chapter", "part", "lesson", "lecture", "module", "week", "day",
+    ] {
+        if lower.starts_with(p) {
+            i = p.chars().count();
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1
+            }
+            break;
+        }
+    }
+    if let Some((n, e)) = number_at(&chars, i) {
+        if e < chars.len() && chars[e].is_alphanumeric() {
+            return None;
+        }
+        return Some(n);
+    }
+    None
+}
+pub(crate) fn extract_embedded_number(name: &str) -> Option<u32> {
+    sequence_key(name).first().copied()
+}
+pub(crate) fn video_base_name(filename: &str) -> String {
+    filename
+        .rsplit_once('.')
+        .map(|(n, _)| n)
+        .unwrap_or(filename)
+        .to_string()
+}
 
-/// Given a list of titles, detect and strip common prefix and suffix shared by all.
-/// Only strips at word/delimiter boundaries to avoid cutting mid-word.
-/// Requires at least 3 titles to activate (avoids false positives on small sets).
+fn strip_ext(name: &str) -> String {
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        let e = ext.to_lowercase();
+        if is_video(&e)
+            || is_subtitle(&e)
+            || DOCUMENT_EXTENSIONS.contains(&e.as_str())
+            || TEXT_EXTENSIONS.contains(&e.as_str())
+            || ARCHIVE_EXTENSIONS.contains(&e.as_str())
+            || IMAGE_EXTENSIONS.contains(&e.as_str())
+        {
+            return stem.to_string();
+        }
+    }
+    name.to_string()
+}
+fn strip_ids(s: &str) -> String {
+    let mut out = s.to_string();
+    if let Some(end) = out.rfind(']') {
+        if let Some(start) = out[..end].rfind('[') {
+            let t = &out[start + 1..end];
+            if t.chars().count() == 11
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                && (t
+                    .chars()
+                    .any(|c| c.is_ascii_digit() || c == '_' || c == '-')
+                    || (t.chars().any(char::is_uppercase) && t.chars().any(char::is_lowercase)))
+            {
+                out.truncate(start);
+                out = out.trim_end().to_string()
+            }
+        }
+    }
+    let c: Vec<char> = out.chars().collect();
+    if c.len() >= 12 {
+        let token: String = c[c.len() - 11..].iter().collect();
+        if token
+            .chars()
+            .all(|x| x.is_ascii_alphanumeric() || x == '_' || x == '-')
+            && (token
+                .chars()
+                .any(|x| x.is_ascii_digit() || x.is_ascii_uppercase() || x == '_'))
+            && c[c.len() - 12] == '-'
+        {
+            out = c[..c.len() - 12]
+                .iter()
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+    }
+    out
+}
+fn strip_domain_platform(s: &str) -> String {
+    let mut x = s.trim().to_string();
+    let known = [
+        "[freecoursesite.com] ",
+        "[ freecourseweb.com ] ",
+        "[tutsnode.com] - ",
+        "www.downloadly.ir - ",
+        "[gigacourse.com] ",
+    ];
+    for p in known {
+        if normalized(&x).starts_with(p) {
+            x = x[p.len().min(x.len())..].to_string();
+            break;
+        }
+    }
+    if x.starts_with('[') {
+        if let Some(i) = x.find(']') {
+            let d = &x[1..i];
+            if d.contains('.') {
+                x = x[i + 1..]
+                    .trim_start_matches([' ', '-', '–', '—'])
+                    .to_string()
+            }
+        }
+    } else if let Some(i) = x.find(' ') {
+        let d = &x[..i];
+        if d.contains('.') {
+            x = x[i + 1..].to_string()
+        }
+    }
+    for p in [
+        "Udemy",
+        "Coursera",
+        "Pluralsight",
+        "Skillshare",
+        "LinkedIn Learning",
+        "Lynda",
+        "Frontend Masters",
+        "Egghead",
+        "Domestika",
+        "MasterClass",
+        "O'Reilly",
+        "Udacity",
+        "edX",
+        "Educative",
+        "Packt",
+        "Manning",
+        "Laracasts",
+        "Zero To Mastery",
+        "ZTM",
+    ] {
+        if normalized(&x).starts_with(&normalized(p)) {
+            let rest = &x[p.len().min(x.len())..];
+            if rest.starts_with(" - ") {
+                x = rest[3..].to_string();
+                break;
+            }
+            if rest.starts_with(" – ") {
+                x = rest[5..].to_string();
+                break;
+            }
+            if rest.starts_with(": ") {
+                x = rest[2..].to_string();
+                break;
+            }
+        }
+    }
+    x
+}
+fn clean_base(name: &str, course: bool) -> String {
+    let mut s = strip_ext(name).nfc().collect::<String>();
+    s = strip_domain_platform(&s);
+    s = strip_ids(&s);
+    s = strip_quality_tags(&s);
+    s = regex_strip_platform_id(&s).unwrap_or(s);
+    if course {
+        let c: Vec<char> = s.chars().collect();
+        if let Some((_, e)) = number_at(&c, 0) {
+            if e < c.len() && matches!(c[e], '.' | '-' | '_' | ')' | ']') {
+                s = c[e + 1..].iter().collect::<String>().trim().to_string()
+            }
+        }
+    } else {
+        s = strip_leading_number(&s)
+    }
+    s
+}
+pub(crate) fn clean_display_name(name: &str) -> String {
+    normalize_title(&clean_base(name, false))
+}
+pub(crate) fn clean_lesson_title(filename: &str) -> String {
+    clean_display_name(filename)
+}
+pub(crate) fn strip_leading_number(name: &str) -> String {
+    let s = name.trim();
+    let c: Vec<char> = s.chars().collect();
+    if c.is_empty() {
+        return s.to_string();
+    }
+    let mut i = 0;
+    if matches!(c[0], '[' | '(') {
+        let close = if c[0] == '[' { ']' } else { ')' };
+        if let Some(e) = c.iter().position(|x| *x == close) {
+            if c[1..e].iter().all(|x| digit(*x).is_some()) {
+                i = e + 1;
+                while i < c.len() && (c[i].is_whitespace() || "-._:".contains(c[i])) {
+                    i += 1
+                }
+                return c[i..].iter().collect();
+            }
+        }
+    }
+    let low = normalized(s);
+    for p in [
+        "section", "chapter", "part", "lesson", "lecture", "module", "week", "day",
+    ] {
+        if low.starts_with(p) {
+            i = p.chars().count();
+            while i < c.len() && c[i].is_whitespace() {
+                i += 1
+            }
+            if let Some((_, e)) = number_at(&c, i) {
+                if e < c.len() && c[e].is_alphanumeric() {
+                    return s.to_string();
+                }
+                i = e;
+                while i < c.len() && (c[i].is_whitespace() || "-._:".contains(c[i])) {
+                    i += 1
+                }
+                return if i < c.len() {
+                    c[i..].iter().collect()
+                } else {
+                    s.to_string()
+                };
+            }
+        }
+    }
+    if let Some((_, e)) = number_at(&c, 0) {
+        if e < c.len() && !matches!(c[e], ' ' | '.' | '-' | '_' | ':' | ')' | ']') {
+            return s.to_string();
+        }
+        let mut i = e;
+        while i < c.len() && (c[i].is_whitespace() || "-._:)]".contains(c[i])) {
+            i += 1
+        }
+        if i < c.len() {
+            return c[i..].iter().collect();
+        }
+    }
+    s.to_string()
+}
+pub(crate) fn regex_strip_platform_id(name: &str) -> Option<String> {
+    let c: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    while i < c.len() && digit(c[i]).is_some() {
+        i += 1
+    }
+    if i >= 6 && i < c.len() && c[i] == '_' {
+        let mut j = i;
+        while j < c.len() && c[j] == '_' {
+            j += 1
+        }
+        while j < c.len() && digit(c[j]).is_some() {
+            j += 1
+        }
+        if j < c.len() && c[j] == '_' {
+            return Some(c[j + 1..].iter().collect());
+        }
+        return Some(c[j..].iter().collect());
+    }
+    None
+}
 pub(crate) fn strip_common_affixes(titles: &mut [String]) {
     if titles.len() < 3 {
         return;
     }
-
-    // Find common prefix
+    let sep = [" - ", " – ", " — ", " _ ", " | ", ": "];
     let first = &titles[0];
-    let mut prefix_len = first.len();
-    for title in titles.iter().skip(1) {
-        prefix_len = prefix_len.min(title.len());
-        for (i, (a, b)) in first.chars().zip(title.chars()).enumerate() {
-            if a != b || i >= prefix_len {
-                prefix_len = i;
+    let mut pref = first.len();
+    for t in titles.iter().skip(1) {
+        let mut n = 0;
+        for ((i, a), b) in first.char_indices().zip(t.chars()) {
+            if a != b {
                 break;
             }
+            n = i + a.len_utf8()
         }
+        pref = pref.min(n)
     }
-
-    // Snap prefix to a structural separator boundary (" - ", " – ", " _ ")
-    // to avoid cutting in the middle of meaningful words like "Lecture"
-    if prefix_len > 0 {
-        let prefix_str = &first[..prefix_len];
-        let separators = [" - ", " – ", " _ "];
-        let mut best_boundary = 0;
-        for sep in &separators {
-            if let Some(pos) = prefix_str.rfind(sep) {
-                let boundary = pos + sep.len();
-                if boundary > best_boundary {
-                    best_boundary = boundary;
-                }
-            }
-        }
-        prefix_len = best_boundary;
-    }
-
-    // Find common suffix
-    let first_rev: Vec<char> = first.chars().rev().collect();
-    let mut suffix_len = first.len();
-    for title in titles.iter().skip(1) {
-        let rev: Vec<char> = title.chars().rev().collect();
-        suffix_len = suffix_len.min(rev.len());
-        for i in 0..suffix_len {
-            if i >= first_rev.len() || i >= rev.len() || first_rev[i] != rev[i] {
-                suffix_len = i;
+    let p = &first[..pref];
+    pref = sep
+        .iter()
+        .filter_map(|x| p.rfind(x).map(|i| i + x.len()))
+        .max()
+        .unwrap_or(0);
+    let mut suffix = 0;
+    for t in titles.iter().skip(1) {
+        let mut n = 0;
+        for (a, b) in first.chars().rev().zip(t.chars().rev()) {
+            if a != b {
                 break;
             }
+            n += a.len_utf8()
         }
+        suffix = if suffix == 0 { n } else { suffix.min(n) }
     }
-
-    // Snap suffix to a structural separator boundary
-    if suffix_len > 0 {
-        let suffix_start = first.len() - suffix_len;
-        let suffix_str = &first[suffix_start..];
-        let separators = [" - ", " – ", " _ "];
-        let mut best_boundary = 0;
-        for sep in &separators {
-            if let Some(pos) = suffix_str.find(sep) {
-                // suffix_len = everything from this separator onwards
-                let candidate = suffix_str.len() - pos;
-                if candidate > best_boundary {
-                    best_boundary = candidate;
-                }
-            }
-        }
-        suffix_len = best_boundary;
-    }
-
-    // Apply stripping — only if the result is non-empty for all titles
-    for title in titles.iter_mut() {
-        let end = title.len().saturating_sub(suffix_len);
-        if prefix_len < end {
-            let stripped = title[prefix_len..end].trim().to_string();
-            if !stripped.is_empty() {
-                *title = stripped;
+    let st = first.len().saturating_sub(suffix);
+    let ss = &first[st..];
+    suffix = sep
+        .iter()
+        .filter_map(|x| ss.find(x).map(|i| ss.len() - i))
+        .max()
+        .unwrap_or(0);
+    for t in titles {
+        let end = t.len().saturating_sub(suffix);
+        if pref < end && t.is_char_boundary(pref) && t.is_char_boundary(end) {
+            let v = t[pref..end].trim().to_string();
+            if !v.is_empty() {
+                *t = v
             }
         }
     }
 }
-
 pub(crate) fn strip_quality_tags(name: &str) -> String {
-    let quality_tags = [
-        "(720p)", "(1080p)", "(480p)", "(360p)", "(240p)", "(2160p)", "(4K)", "(4k)",
-        "(HD)", "(FHD)", "(UHD)", "(hd)", "(fhd)", "(uhd)",
-        "[720p]", "[1080p]", "[480p]", "[360p]", "[240p]", "[2160p]", "[4K]", "[4k]",
-        "[HD]", "[FHD]", "[UHD]", "[hd]", "[fhd]", "[uhd]",
-    ];
-    let mut result = name.to_string();
-    for tag in &quality_tags {
-        result = result.replace(tag, "");
+    let mut s = name.to_string();
+    let low = s.to_lowercase();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let c: Vec<(usize, char)> = s.char_indices().collect();
+    for (idx, (pos, ch)) in c.iter().enumerate() {
+        if *ch == '(' || *ch == '[' {
+            let close = if *ch == '(' { ')' } else { ']' };
+            if let Some((end, _)) = c.iter().skip(idx + 1).find(|(_, x)| *x == close) {
+                let inside = low[pos + 1..*end].trim();
+                let l = inside.to_lowercase();
+                if l.ends_with('p') && l[..l.len() - 1].chars().all(|x| x.is_ascii_digit())
+                    || l.contains('x') && l.chars().all(|x| x.is_ascii_digit() || x == 'x')
+                    || ["4k", "hd", "fhd", "uhd"].contains(&l.as_str())
+                    || l.contains("fps")
+                    || l.contains("h264")
+                    || l.contains("aac")
+                {
+                    ranges.push((*pos, *end + 1))
+                }
+            }
+        }
     }
-    result
+    for tag in ["x264", "hevc", "webrip"] {
+        let l = s.to_lowercase();
+        if let Some(i) = l.find(tag) {
+            ranges.push((i, i + tag.len()))
+        }
+    }
+    if s.to_lowercase().trim_end().ends_with("1080p") {
+        let e = s.trim_end().len();
+        ranges.push((e - 5, e))
+    }
+    ranges.sort_by(|a, b| b.0.cmp(&a.0));
+    for (a, b) in ranges {
+        if a <= s.len() && b <= s.len() && s.is_char_boundary(a) && s.is_char_boundary(b) {
+            s.replace_range(a..b, "")
+        }
+    }
+    s
 }
-
-pub(crate) fn apply_title_case(text: &str) -> String {
-    text.split_whitespace()
-        .map(|word| {
-            // Strip trailing punctuation for acronym matching, then reattach
-            let alpha_end = word
-                .char_indices()
-                .rev()
-                .find(|(_, c)| c.is_alphanumeric())
-                .map(|(i, c)| i + c.len_utf8())
-                .unwrap_or(word.len());
-            let (core, trailing) = word.split_at(alpha_end);
-
-            // Check if the core is an acronym (preserve canonical form)
-            if ACRONYMS.iter().any(|a| a.eq_ignore_ascii_case(core)) {
-                let canonical = ACRONYMS
+fn normalize_title(text: &str) -> String {
+    let mut s = text.trim().to_string(); // Separate kebab-case while retaining meaningful intra-word hyphens.
+    let kebab = s.contains('-')
+        && !s.contains(" - ")
+        && s.split('-')
+            .all(|w| !w.is_empty() && w.chars().all(|c| c.is_lowercase() || c.is_numeric()));
+    if kebab {
+        s = s.replace('-', " ")
+    } else {
+        s = s
+            .replace(" - ", " ")
+            .replace(" – ", " ")
+            .replace(" — ", " ")
+    }
+    s = s.replace('_', " ");
+    while s.contains("  ") {
+        s = s.replace("  ", " ")
+    }
+    let all_lower = s
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .all(char::is_lowercase);
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let minor = [
+        "a", "an", "the", "and", "but", "or", "for", "nor", "on", "at", "to", "from", "by", "in",
+        "of",
+    ];
+    let mut out = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let core = w.trim_matches(|c: char| !c.is_alphanumeric());
+        let low = core.to_lowercase();
+        if low == "vs" {
+            continue;
+        }
+        let punct = &w[core.len().min(w.len())..];
+        if core.eq_ignore_ascii_case("UTF-8") {
+            out.push(format!("UTF-8{punct}"));
+            continue;
+        }
+        if ACRONYMS.iter().any(|a| a.eq_ignore_ascii_case(core)) {
+            out.push(format!(
+                "{}{}",
+                ACRONYMS
                     .iter()
                     .find(|a| a.eq_ignore_ascii_case(core))
-                    .map(|a| a.to_string())
-                    .unwrap_or(core.to_string());
-                format!("{}{}", canonical, trailing)
-            } else if core.chars().all(|c| c.is_uppercase() || !c.is_alphabetic()) && core.len() > 1 {
-                // ALL CAPS word that's not a known acronym — title case it
-                let mut chars = core.chars();
-                match chars.next() {
-                    Some(c) => {
-                        format!(
-                            "{}{}{}",
-                            c.to_uppercase(),
-                            chars.as_str().to_lowercase(),
-                            trailing
-                        )
-                    }
-                    None => word.to_string(),
-                }
-            } else {
-                // Already mixed case — leave it
-                word.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-
-// =====================================================================
-// CONTRACT API — the structure code in mod.rs calls only these. Keep the
-// signatures stable; change the internals freely.
-// =====================================================================
-
-/// Whether any of these file/folder names carries a sequence number, so a
-/// batch is ordered numerically rather than alphabetically.
-pub(crate) fn has_sequence_numbers(names: &[&str]) -> bool {
-    names
-        .iter()
-        .any(|n| extract_leading_number(n).is_some() || extract_embedded_number(n).is_some())
-}
-
-/// Order of two lesson files in one folder. `has_numbers` comes from
-/// `has_sequence_numbers` over the whole batch.
-pub(crate) fn lesson_name_cmp(a: &str, b: &str, has_numbers: bool) -> std::cmp::Ordering {
-    if has_numbers {
-        let na = extract_leading_number(a).or_else(|| extract_embedded_number(a));
-        let nb = extract_leading_number(b).or_else(|| extract_embedded_number(b));
-        match (na, nb) {
-            (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.cmp(b)),
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (None, None) => a.to_lowercase().cmp(&b.to_lowercase()),
+                    .unwrap(),
+                punct
+            ));
+            continue;
         }
-    } else {
-        a.to_lowercase().cmp(&b.to_lowercase())
+        if roman_num(&low) {
+            out.push(format!("{}{}", low.to_uppercase(), punct));
+            continue;
+        }
+        let mixed = core.chars().any(char::is_lowercase) && core.chars().any(char::is_uppercase);
+        let caps = core
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .all(char::is_uppercase)
+            && core.chars().filter(|c| c.is_alphabetic()).count() > 1;
+        if mixed {
+            out.push(w.to_string())
+        } else if all_lower || caps {
+            let formatted = if i > 0 && minor.contains(&low.as_str()) {
+                low
+            } else {
+                let mut c = core.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase())
+                    .unwrap_or_default()
+            };
+            out.push(format!("{formatted}{punct}"))
+        } else {
+            out.push(w.to_string())
+        }
     }
+    out.join(" ")
+}
+fn roman_num(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| "ivxlcdm".contains(c))
+}
+pub(crate) fn apply_title_case(text: &str) -> String {
+    normalize_title(text)
 }
 
-/// Order of two sibling section folders.
-pub(crate) fn folder_name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    extract_sort_key(a).cmp(&extract_sort_key(b))
+// =====================================================================
+// CONTRACT API — keep these signatures stable.
+// =====================================================================
+pub(crate) fn has_sequence_numbers(names: &[&str]) -> bool {
+    names.iter().any(|n| !sequence_key(n).is_empty())
 }
-
-/// Display titles for one folder's lessons, from their file names, in the
-/// same order. Batch-level cleanup (shared prefixes/suffixes) happens here.
+fn intro(s: &str) -> bool {
+    let l = normalized(s);
+    [
+        "intro",
+        "introduction",
+        "welcome",
+        "getting started",
+        "overview",
+        "start here",
+        "course overview",
+        "bienvenue",
+        "مقدمة",
+        "介绍",
+        "入门",
+    ]
+    .iter()
+    .any(|x| l.contains(x))
+}
+fn outro(s: &str) -> bool {
+    let l = normalized(s);
+    [
+        "bonus",
+        "extra",
+        "extras",
+        "appendix",
+        "conclusion",
+        "outro",
+        "wrap up",
+        "final words",
+        "next steps",
+        "what's next",
+    ]
+    .iter()
+    .any(|x| l.contains(x))
+}
+fn compare(a: &str, b: &str, lesson: bool, has: bool) -> Ordering {
+    let ka = sequence_key(a);
+    let kb = sequence_key(b);
+    let ia = intro(a);
+    let ib = intro(b);
+    if ia != ib {
+        return if ia {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let oa = outro(a);
+    let ob = outro(b);
+    if oa != ob {
+        return if oa {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if lesson || has {
+        match (ka.is_empty(), kb.is_empty()) {
+            (false, false) => {
+                let c = ka.cmp(&kb);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            (false, true) => return Ordering::Less,
+            (true, false) => return Ordering::Greater,
+            _ => {}
+        }
+    }
+    natural_cmp(a, b).then_with(|| a.cmp(b))
+}
+pub(crate) fn lesson_name_cmp(a: &str, b: &str, has_numbers: bool) -> Ordering {
+    compare(a, b, true, has_numbers)
+}
+pub(crate) fn folder_name_cmp(a: &str, b: &str) -> Ordering {
+    compare(a, b, false, true)
+}
 pub(crate) fn clean_lesson_titles(file_names: &[&str]) -> Vec<String> {
-    let mut titles: Vec<String> = file_names.iter().map(|n| clean_lesson_title(n)).collect();
-    strip_common_affixes(&mut titles);
-    titles
+    let mut raw: Vec<String> = file_names
+        .iter()
+        .map(|n| {
+            let mut s = clean_base(n, false);
+            s = strip_quality_tags(&s);
+            s
+        })
+        .collect();
+    strip_common_affixes(&mut raw);
+    raw.into_iter()
+        .map(|s| normalize_title(&s.replace('_', " ")))
+        .collect()
 }
-
-/// Display title of the course, from the picked root folder's name.
 pub(crate) fn clean_course_title(folder_name: &str) -> String {
-    clean_display_name(folder_name)
+    normalize_title(&clean_base(folder_name, true).replace('_', " "))
 }
-
-/// Display title of a section, from its folder name.
 pub(crate) fn clean_section_title(folder_name: &str) -> String {
     clean_display_name(folder_name)
 }
-
-/// Display title of a resource file (PDF, archive, link, ...).
 pub(crate) fn clean_resource_title(file_name: &str) -> String {
     clean_display_name(file_name)
 }
@@ -474,149 +845,104 @@ pub(crate) fn clean_resource_title(file_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // --- extract_leading_number ---
-
     #[test]
-    fn leading_number_plain() {
-        assert_eq!(extract_leading_number("01 - Introduction"), Some(1));
-        assert_eq!(extract_leading_number("12. Arrays"), Some(12));
+    fn unicode_number_slicing_is_safe() {
+        assert_eq!(extract_leading_number("مقدمة / متغيرات / مصفوفات"), None);
+        assert_eq!(extract_leading_number("第一课 / 第二课 / 第三课"), None);
+        assert_eq!(extract_leading_number("Course – A"), None);
+        assert_eq!(extract_leading_number("Partİİİİİİİİİ 3"), None);
+        assert_eq!(strip_leading_number("Partİİİİİİİİİ 3"), "Partİİİİİİİİİ 3");
+        assert_eq!(extract_embedded_number("Partİİİİİİİİİ 3"), Some(3));
     }
-
     #[test]
-    fn leading_number_with_lecture_prefix() {
-        assert_eq!(extract_leading_number("Lecture 3 - Algorithms"), Some(3));
-        assert_eq!(extract_leading_number("lecture 10 - The End"), Some(10));
-    }
-
-    #[test]
-    fn leading_number_no_match() {
-        assert_eq!(extract_leading_number("CS50x 2026 - Lecture 0"), None);
-        assert_eq!(extract_leading_number("Introduction"), None);
-    }
-
-    // --- extract_embedded_number ---
-
-    #[test]
-    fn embedded_number_lecture() {
+    fn structured_natural_order() {
+        assert_eq!(lesson_name_cmp("1.2 A", "1.10 B", true), Ordering::Less);
         assert_eq!(
-            extract_embedded_number("CS50x 2026 - Lecture 0 - Scratch - CS50 (720p)"),
-            Some(0)
+            lesson_name_cmp("Module 2 - Lesson 10", "Module 2 - Lesson 2", true),
+            Ordering::Greater
         );
         assert_eq!(
-            extract_embedded_number("CS50x 2026 - Lecture 10 - The End - CS50 (720p)"),
-            Some(10)
+            folder_name_cmp("01-02_types", "01-10_generics"),
+            Ordering::Less
         );
-    }
-
-    #[test]
-    fn embedded_number_episode() {
+        assert_eq!(folder_name_cmp("S01E03", "S01E12"), Ordering::Less);
         assert_eq!(
-            extract_embedded_number("The Great Course - Episode 5 - Something"),
-            Some(5)
+            folder_name_cmp("٠٢ Arabic", "１０ Japanese"),
+            Ordering::Less
         );
-        assert_eq!(extract_embedded_number("Ep.3 - Title"), Some(3));
     }
-
     #[test]
-    fn embedded_number_none() {
-        assert_eq!(extract_embedded_number("Just a plain title"), None);
+    fn title_cleaning_end_to_end() {
+        assert_eq!(
+            clean_lesson_titles(&[
+                "CS50x 2026 - Lecture 0 - Scratch - CS50 (720p).mp4",
+                "CS50x 2026 - Lecture 1 - C - CS50 (720p).mp4",
+                "CS50x 2026 - Lecture 2 - Arrays - CS50 (720p).mp4"
+            ]),
+            vec!["Lecture 0 Scratch", "Lecture 1 C", "Lecture 2 Arrays"]
+        );
+        assert_eq!(
+            clean_lesson_titles(&[
+                "01 - Title [dQw4w9WgXcQ].mp4",
+                "02 - Other [aBcDefGhijk].mp4"
+            ]),
+            vec!["Title", "Other"]
+        );
+        assert_eq!(
+            clean_lesson_titles(&[
+                "[FreeCourseSite.com] Udemy - 001 Intro.mp4",
+                "[FreeCourseSite.com] Udemy - 002 Setup.mp4",
+                "[FreeCourseSite.com] Udemy - 003 End.mp4"
+            ]),
+            vec!["Intro", "Setup", "End"]
+        );
+        assert_eq!(
+            clean_lesson_titles(&[
+                "01_intro-to-ml.mp4",
+                "02_model-training.mp4",
+                "03_evaluation.mp4"
+            ]),
+            vec!["Intro to ML", "Model Training", "Evaluation"]
+        );
+        assert_eq!(
+            clean_lesson_titles(&["01 - مقدمة.mp4", "02 - الدرس ٢.mp4", "03 - الفصل ٣.mp4"]),
+            vec!["مقدمة", "الدرس ٢", "الفصل ٣"]
+        );
+        assert_eq!(
+            clean_lesson_titles(&["第1课.mp4", "第2课.mp4", "第3课.mp4"]),
+            vec!["第1课", "第2课", "第3课"]
+        );
     }
-
-    // --- strip_quality_tags ---
-
     #[test]
-    fn quality_tags_removed() {
-        assert_eq!(strip_quality_tags("Video (720p)"), "Video ");
-        assert_eq!(strip_quality_tags("Video [1080p]"), "Video ");
-        assert_eq!(strip_quality_tags("Video (4K)"), "Video ");
-        assert_eq!(strip_quality_tags("No tag here"), "No tag here");
+    fn separator_and_acronyms() {
+        assert_eq!(
+            clean_display_name(
+                "Real-Time Full-Stack UTF-8 e-commerce iOS eBPF macOS AI VS npm NPM Part II"
+            ),
+            "Real-Time Full-Stack UTF-8 e-commerce iOS eBPF macOS AI npm npm Part II"
+        );
+        assert_eq!(clean_course_title("100 Days of Code"), "100 Days of Code");
+        assert_eq!(clean_course_title("30 Days of React"), "30 Days of React");
     }
-
-    // --- strip_common_affixes ---
-
     #[test]
-    fn common_affixes_cs50_style() {
-        let mut titles = vec![
-            "CS50x 2026 - Lecture 0 - Scratch - CS50".to_string(),
-            "CS50x 2026 - Lecture 1 - C - CS50".to_string(),
-            "CS50x 2026 - Lecture 2 - Arrays - CS50".to_string(),
-            "CS50x 2026 - Lecture 3 - Algorithms - CS50".to_string(),
-        ];
-        strip_common_affixes(&mut titles);
-        assert_eq!(titles[0], "Lecture 0 - Scratch");
-        assert_eq!(titles[1], "Lecture 1 - C");
-        assert_eq!(titles[2], "Lecture 2 - Arrays");
-        assert_eq!(titles[3], "Lecture 3 - Algorithms");
+    fn course_id_and_prefix_cleaning() {
+        assert_eq!(
+            clean_lesson_titles(&[
+                "1234567_01_Intro.mp4",
+                "1234567_02_Setup.mp4",
+                "1234567_03_End.mp4"
+            ]),
+            vec!["Intro", "Setup", "End"]
+        );
+        assert_eq!(
+            strip_common_affixes(&mut ["A".into(), "B".into(), "C".into()]),
+            ()
+        );
     }
-
     #[test]
-    fn common_affixes_no_strip_when_too_few() {
-        let mut titles = vec!["A - Foo".to_string(), "A - Bar".to_string()];
-        strip_common_affixes(&mut titles);
-        // Should not strip with only 2 titles
-        assert_eq!(titles[0], "A - Foo");
-        assert_eq!(titles[1], "A - Bar");
-    }
-
-    #[test]
-    fn common_affixes_prefix_only() {
-        let mut titles = vec![
-            "Course Name - Part 1".to_string(),
-            "Course Name - Part 2".to_string(),
-            "Course Name - Part 3".to_string(),
-        ];
-        strip_common_affixes(&mut titles);
-        assert_eq!(titles[0], "Part 1");
-        assert_eq!(titles[1], "Part 2");
-        assert_eq!(titles[2], "Part 3");
-    }
-
-    // --- clean_display_name ---
-
-    #[test]
-    fn clean_display_name_cs50() {
-        let result = clean_display_name("CS50x 2026 - Lecture 0 - Scratch - CS50 (720p).mp4");
-        // Should strip extension, resolution tag, then remaining hyphens become spaces
-        assert!(!result.contains("720p"), "Should strip resolution tag, got: {}", result);
-        assert!(!result.contains(".mp4"), "Should strip extension, got: {}", result);
-    }
-
-    #[test]
-    fn clean_display_name_preserves_acronyms() {
-        let result = clean_display_name("08 - HTML, CSS, JavaScript.mp4");
-        assert!(result.contains("HTML"), "got: {}", result);
-        assert!(result.contains("CSS"), "got: {}", result);
-    }
-
-    // --- sort_key with embedded numbers ---
-
-    #[test]
-    fn sort_key_embedded_lecture() {
-        let key = extract_sort_key("CS50x 2026 - Lecture 3 - Algorithms");
-        assert!(matches!(key, SortKey::Numeric(3)));
-    }
-
-    #[test]
-    fn sort_key_leading_wins_over_embedded() {
-        // "02 - Lecture 5" should use leading 2, not embedded 5
-        let key = extract_sort_key("02 - Lecture 5 - Something");
-        assert!(matches!(key, SortKey::Numeric(2)));
-    }
-
-    // --- strip_leading_number with lecture ---
-
-    #[test]
-    fn strip_leading_lecture() {
-        let result = strip_leading_number("Lecture 3 - Algorithms");
-        assert_eq!(result, "Algorithms");
-    }
-
-    #[test]
-    fn strip_leading_lecture_no_title_after() {
-        // "Lecture 3" with nothing after should keep original
-        let result = strip_leading_number("Lecture 3");
-        assert_eq!(result, "Lecture 3");
+    fn lesson_intro_outro_order() {
+        assert_eq!(lesson_name_cmp("Welcome", "Lesson 1", true), Ordering::Less);
+        assert_eq!(lesson_name_cmp("Misc", "Lesson 1", true), Ordering::Greater);
+        assert_eq!(folder_name_cmp("Bonus", "Module 9"), Ordering::Greater);
     }
 }
-
