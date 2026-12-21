@@ -548,13 +548,22 @@ mod tests {
 
     /// Parse the fixture both ways, assert they agree, return the remote parse.
     fn parse_both(case: &str, course_name: &str, paths: &[&str]) -> ParsedCourse {
+        let files: Vec<(&str, &[u8])> = paths.iter().map(|p| (*p, &b""[..])).collect();
+        parse_both_files(case, course_name, &files)
+    }
+
+    /// Like `parse_both`, with file contents for the local copy (the remote
+    /// listing has names only, as SFTP/WebDAV/S3 give).
+    fn parse_both_files(case: &str, course_name: &str, files: &[(&str, &[u8])]) -> ParsedCourse {
+        let paths: Vec<&str> = files.iter().map(|(p, _)| *p).collect();
+        let paths = &paths[..];
         let base = std::env::temp_dir().join(format!("ckourse_parity_{case}"));
         let _ = fs::remove_dir_all(&base);
         let dir = base.join(course_name);
-        for path in paths {
+        for (path, bytes) in files {
             let file = dir.join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(&file, b"").unwrap();
+            fs::write(&file, bytes).unwrap();
         }
         let local = parse_folder(&dir);
         let _ = fs::remove_dir_all(&base);
@@ -845,5 +854,138 @@ mod tests {
         let c = parse_source_tree("C", children, "srv:s:/C").unwrap();
         assert!(c.resources.is_empty());
         assert_eq!(section_titles(&c), vec!["C"]);
+    }
+
+    // --- ".ts": MPEG-TS video or TypeScript ---
+
+    /// Two MPEG-TS packets: sync byte 0x47 at offsets 0 and 188.
+    fn mpeg_ts_bytes() -> Vec<u8> {
+        let mut b = vec![0u8; 376];
+        b[0] = 0x47;
+        b[188] = 0x47;
+        b
+    }
+
+    #[test]
+    fn parity_typescript_files_are_code_not_lessons() {
+        let ts = b"export const x: number = 1;\n";
+        let c = parse_both_files(
+            "typescript",
+            "TS Course",
+            &[
+                ("01 Basics/01 Intro.mp4", b""),
+                ("01 Basics/02 Types.mp4", b""),
+                ("01 Basics/code/index.ts", ts),
+                ("01 Basics/code/types.ts", ts),
+                ("02 Generics/01 Generics.mp4", b""),
+                ("02 Generics/02 Constraints.mp4", b""),
+                ("02 Generics/starter.ts", ts),
+            ],
+        );
+        assert_eq!(section_titles(&c), vec!["Basics", "Generics"]);
+        assert_eq!(c.total_video_count, 4);
+        let code = |s: usize| -> Vec<String> {
+            c.sections[s].lessons[0]
+                .resources
+                .iter()
+                .filter(|r| matches!(r.resource_type, ResourceType::Code))
+                .map(|r| r.path.rsplit('/').next().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(code(0), vec!["index.ts", "types.ts"]);
+        assert_eq!(code(1), vec!["starter.ts"]);
+    }
+
+    #[test]
+    fn parity_mpeg_ts_recordings_stay_lessons() {
+        let ts = mpeg_ts_bytes();
+        let c = parse_both_files(
+            "mpeg_ts",
+            "Stream Rip",
+            &[("01 Intro.ts", &ts[..]), ("02 Setup.ts", &ts[..]), ("03 Deploy.ts", &ts[..])],
+        );
+        assert_eq!(c.total_video_count, 3);
+        assert_eq!(lesson_titles(&c.sections[0]).len(), 3);
+    }
+
+    #[test]
+    fn local_ts_text_file_with_a_lesson_name_is_not_a_lesson() {
+        // The bytes decide locally, whatever the name says.
+        let base = std::env::temp_dir().join("ckourse_ts_sniff");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("01 Intro.mp4"), b"").unwrap();
+        fs::write(base.join("02 Intro.ts"), b"const a = 1;").unwrap();
+        let c = parse_folder(&base).unwrap();
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(c.total_video_count, 1);
+        assert!(matches!(c.resources[0].resource_type, ResourceType::Code));
+    }
+
+    #[test]
+    fn remote_ts_follows_mime_type_then_name_and_neighbours() {
+        let mut drive = entry_tree("gdrive:", &["lesson.ts", "02 Intro.ts"]);
+        drive[0].mime_type = "video/mp2t".to_string();
+        drive[1].mime_type = "text/vnd.trolltech.linguist".to_string();
+        let c = parse_source_tree("C", drive, "gdrive:root").unwrap();
+        assert_eq!(c.total_video_count, 1, "Drive MIME decides");
+
+        let beside_code = entry_tree("srv:s:/C", &["01 Intro.mp4", "02 Intro.ts", "package.json"]);
+        let c = parse_source_tree("C", beside_code, "srv:s:/C").unwrap();
+        assert_eq!(c.total_video_count, 1, "a .ts beside package.json is TypeScript");
+
+        let code_names = entry_tree("srv:s:/C", &["01 Intro.mp4", "app.spec.ts", "types.d.ts", "utils.ts"]);
+        let c = parse_source_tree("C", code_names, "srv:s:/C").unwrap();
+        assert_eq!(c.total_video_count, 1);
+        assert_eq!(c.resources.len(), 3);
+        assert!(c.resources.iter().all(|r| matches!(r.resource_type, ResourceType::Code)));
+    }
+
+    #[test]
+    fn code_folder_with_videos_is_not_a_section() {
+        let c = parse_both(
+            "code_folder_videos",
+            "Course",
+            &["01 Basics/01 a.mp4", "01 Basics/02 b.mp4", "01 Basics/Source Code/demo.mp4", "02 More/01 c.mp4", "02 More/02 d.mp4"],
+        );
+        assert_eq!(section_titles(&c), vec!["Basics", "More"]);
+        assert_eq!(c.total_video_count, 4);
+    }
+
+    // --- Root videos beside an intro section ---
+
+    #[test]
+    fn parity_root_videos_join_an_existing_intro_section() {
+        let c = parse_both(
+            "intro_merge",
+            "Mixed intro",
+            &[
+                "Welcome.mp4",
+                "Introduction/01 Hi.mp4",
+                "Introduction/02 Plan.mp4",
+                "Introduction/Tools/01 Editor.mp4",
+                "Introduction/Tools/02 Terminal.mp4",
+                "01 Setup/01 Install.mp4",
+                "01 Setup/02 Run.mp4",
+            ],
+        );
+        assert_eq!(section_titles(&c), vec!["Introduction", "Introduction — Tools", "Setup"]);
+        assert_eq!(orders(&c), vec![0, 1, 2]);
+        let intro = &c.sections[0];
+        assert!(intro.lessons[0].video_path.ends_with("/Welcome.mp4"));
+        assert_eq!(intro.lessons.iter().map(|l| l.order).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert!(!c.confidence_reasons.iter().any(|r| r.contains("Mixed")));
+    }
+
+    #[test]
+    fn section_titles_are_never_repeated() {
+        let c = parse_both(
+            "dup_titles",
+            "Course",
+            &["01 Basics/01 a.mp4", "01 Basics/02 b.mp4", "Basics/01 c.mp4", "Basics/02 d.mp4"],
+        );
+        let titles = section_titles(&c);
+        assert_eq!(titles.len(), 2);
+        assert_ne!(titles[0], titles[1]);
     }
 }

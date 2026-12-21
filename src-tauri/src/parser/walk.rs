@@ -3,9 +3,11 @@
 //! tree before structure detection.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
-use super::classify::is_ignored_entry;
+use super::classify::{ext_of, is_ignored_entry};
+use super::tree::{MPEG_TS_MIME, TYPESCRIPT_MIME};
 use super::SourceEntry;
 
 /// Deepest folder level read below the course root. Real courses rarely go
@@ -56,10 +58,40 @@ fn read_dir_entries(dir: &Path, depth: usize, budget: &mut usize) -> Result<Vec<
             let children = read_dir_entries(&path, depth + 1, budget).unwrap_or_default();
             out.push(SourceEntry { uri, name, mime_type: String::new(), is_folder: true, duration_secs: 0, children });
         } else if path.is_file() {
-            out.push(SourceEntry { uri, name, mime_type: String::new(), is_folder: false, duration_secs: 0, children: Vec::new() });
+            let mime_type = local_mime(&path, &name);
+            out.push(SourceEntry { uri, name, mime_type, is_folder: false, duration_secs: 0, children: Vec::new() });
         }
     }
     Ok(out)
+}
+
+/// MPEG-TS packets are 188 bytes, each opening with this sync byte.
+const TS_SYNC: u8 = 0x47;
+const TS_PACKET: usize = 188;
+
+/// MIME type for the one extension whose meaning the name cannot settle:
+/// ".ts" is an MPEG-TS recording ("01 Intro.ts" from a stream rip) or
+/// TypeScript ("index.ts" in the exercise files). Empty for everything else.
+fn local_mime(path: &Path, name: &str) -> String {
+    if ext_of(name) != "ts" {
+        return String::new();
+    }
+    let mime = if is_mpeg_ts_file(path) { MPEG_TS_MIME } else { TYPESCRIPT_MIME };
+    mime.to_string()
+}
+
+/// Sync byte at offset 0, and at 188 when the file holds a second packet.
+fn is_mpeg_ts_file(path: &Path) -> bool {
+    let mut head = [0u8; TS_PACKET + 1];
+    let Ok(mut file) = fs::File::open(path) else { return false };
+    let mut len = 0;
+    while len < head.len() {
+        match file.read(&mut head[len..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => len += n,
+        }
+    }
+    len > 0 && head[0] == TS_SYNC && (len <= TS_PACKET || head[TS_PACKET] == TS_SYNC)
 }
 
 /// Drop ignored entries (`.DS_Store`, `__MACOSX/`, Synology `@eaDir/`, …),

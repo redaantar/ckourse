@@ -42,12 +42,55 @@ fn has_video_ext(name: &str) -> bool {
     !ext.is_empty() && is_lesson_video(&format!("lesson.{ext}"))
 }
 
-fn is_lesson(e: &SourceEntry, kind: LessonKind) -> bool {
+/// MIME type `walk.rs` gives a local ".ts" file whose bytes are MPEG-TS.
+pub(crate) const MPEG_TS_MIME: &str = "video/mp2t";
+/// MIME type `walk.rs` gives a local ".ts" file that is TypeScript source.
+pub(crate) const TYPESCRIPT_MIME: &str = "text/typescript";
+
+/// Siblings that mark a folder as a code project: a ".ts" beside them is
+/// TypeScript, not an MPEG-TS recording.
+fn is_code_sibling(e: &SourceEntry) -> bool {
+    let lower = e.name.to_lowercase();
+    matches!(ext_of(&lower).as_str(), "js" | "jsx" | "tsx" | "mjs" | "cjs" | "json")
+        || (ext_of(&lower) == "ts" && is_code_ts_name(&e.name))
+}
+
+/// A ".ts" name that reads as TypeScript: "types.d.ts", "app.spec.ts",
+/// "index.ts", or an identifier such as "types.ts" / "userService.ts" — not a
+/// lesson title like "01 Intro.ts".
+fn is_code_ts_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    if [".d.ts", ".spec.ts", ".test.ts"].iter().any(|s| lower.ends_with(s)) {
+        return true;
+    }
+    let stem = &name[..name.len() - 3];
+    let identifier = stem.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && stem.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    stem == "index" || identifier
+}
+
+/// Whether a ".ts" file is an MPEG-TS video. Local files were sniffed by
+/// `walk.rs` and carry the verdict as their MIME type; Drive reports one; a
+/// bare SFTP/WebDAV/S3 listing is judged by its name and its neighbours.
+fn is_mpeg_ts(e: &SourceEntry, siblings: &[SourceEntry]) -> bool {
+    if !e.mime_type.is_empty() {
+        return e.mime_type.starts_with("video/");
+    }
+    !is_code_ts_name(&e.name) && !siblings.iter().any(|s| !s.is_folder && !std::ptr::eq(s, e) && is_code_sibling(s))
+}
+
+/// `siblings` is the folder listing `e` belongs to.
+fn is_lesson(e: &SourceEntry, siblings: &[SourceEntry], kind: LessonKind) -> bool {
     if e.is_folder {
         return false;
     }
     match kind {
         LessonKind::Video => {
+            // ".ts" is both MPEG-TS and TypeScript; decide before the
+            // extension table, whether or not it lists "ts".
+            if ext_of(&e.name) == "ts" {
+                return is_mpeg_ts(e, siblings) && is_lesson_video(&format!("{}.mp4", &e.name[..e.name.len() - 3]));
+            }
             if has_video_ext(&e.name) {
                 return is_lesson_video(&e.name);
             }
@@ -59,10 +102,16 @@ fn is_lesson(e: &SourceEntry, kind: LessonKind) -> bool {
     }
 }
 
+/// Whether lessons sit anywhere below. Code folders ("code/", "Starter
+/// Files/") never hold lessons: their files are resources.
 fn has_lessons(entries: &[SourceEntry], kind: LessonKind) -> bool {
-    entries
-        .iter()
-        .any(|e| if e.is_folder { has_lessons(&e.children, kind) } else { is_lesson(e, kind) })
+    entries.iter().any(|e| {
+        if e.is_folder {
+            !is_code_folder(&e.name) && has_lessons(&e.children, kind)
+        } else {
+            is_lesson(e, entries, kind)
+        }
+    })
 }
 
 fn is_subtitle_file(e: &SourceEntry) -> bool {
@@ -97,14 +146,14 @@ impl<'a> View<'a> {
         };
         for e in children {
             if e.is_folder {
-                if has_lessons(&e.children, kind) {
+                if !is_code_folder(&e.name) && has_lessons(&e.children, kind) {
                     v.content.push(e);
                 } else if is_subtitle_folder(&e.name) {
                     v.sub_folders.push(e);
                 } else {
                     v.res_folders.push(e);
                 }
-            } else if is_lesson(e, kind) {
+            } else if is_lesson(e, children, kind) {
                 v.lessons.push(e);
             } else if is_subtitle_file(e) {
                 v.subs.push(e);
@@ -124,7 +173,9 @@ impl<'a> View<'a> {
         self.files
             .iter()
             .copied()
-            .filter(|f| !has_video_ext(&f.name))
+            // Sample videos ("trailer.mp4") are neither lessons nor resources;
+            // a ".ts" that is not a lesson is TypeScript.
+            .filter(|f| !has_video_ext(&f.name) || ext_of(&f.name) == "ts")
             .filter(|f| !is_root || !(is_description_file(&f.name) || is_thumbnail_file(&f.name)))
             .collect()
     }
@@ -167,7 +218,9 @@ fn gather_subs<'a>(v: &View<'a>, inherited: Vec<SubInput<'a>>) -> (Vec<SubInput<
 
 fn make_resource(e: &SourceEntry, code: bool) -> Option<ParsedResource> {
     let resource_type = match resource_type_of(&e.name)? {
-        ResourceType::Other if code => ResourceType::Code,
+        ResourceType::Other if code || ext_of(&e.name) == "ts" => ResourceType::Code,
+        // Classify may call ".ts" video (MPEG-TS); here it is source code.
+        _ if ext_of(&e.name) == "ts" => ResourceType::Code,
         rt => rt,
     };
     Some(ParsedResource { title: clean_resource_title(&e.name), path: e.uri.clone(), resource_type })
@@ -249,6 +302,28 @@ struct Builder {
     /// Names that fixed lesson order, for the "No numbered files" check.
     order_names: Vec<String>,
     positional: bool,
+    /// Per section: whether it is a direct child folder of the course root.
+    top_level: Vec<bool>,
+}
+
+/// Section titles that already mean "the start of the course".
+const INTRO_TITLES: &[&str] = &["introduction", "intro", "welcome", "getting started", "start here", "overview"];
+
+fn is_intro_title(title: &str) -> bool {
+    INTRO_TITLES.contains(&title.trim().to_lowercase().as_str())
+}
+
+/// Two folders can clean to one title ("01 Basics" and "Basics"); number the
+/// repeats so every section stays distinguishable: "Basics", "Basics (2)".
+fn dedupe_titles(sections: &mut [ParsedSection]) {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for section in sections.iter_mut() {
+        let count = seen.entry(section.title.to_lowercase()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            section.title = format!("{} ({})", section.title, count);
+        }
+    }
 }
 
 impl Builder {
@@ -314,6 +389,12 @@ impl Builder {
             if targets.is_empty() {
                 if is_root {
                     self.course_resources.push(resource);
+                } else if matches!(resource.resource_type, ResourceType::Code) {
+                    // "02 Generics/starter.ts" beside the videos: the
+                    // section's code, kept on its first lesson.
+                    if let Some(lesson) = lessons.first_mut() {
+                        lesson.resources.push(resource);
+                    }
                 }
                 continue;
             }
@@ -413,6 +494,39 @@ impl Builder {
     fn push_section(&mut self, path: &[String], lessons: Vec<ParsedLesson>) {
         let order = self.sections.len();
         self.sections.push(ParsedSection { title: path.join(" — "), order, lessons });
+        self.top_level.push(path.len() == 1);
+    }
+
+    /// Root videos beside sections, when a top-level section is already an
+    /// introduction ("Welcome.mp4" beside "Introduction/01 Hi.mp4"), open that
+    /// section, moved first, rather than a second "Introduction". Section 0
+    /// must be the root's. Returns whether it merged.
+    fn merge_root_into_intro(&mut self) -> bool {
+        let Some(target) = (1..self.sections.len())
+            .find(|&i| self.top_level[i] && is_intro_title(&self.sections[i].title))
+        else {
+            return false;
+        };
+        let root = self.sections.remove(0);
+        self.top_level.remove(0);
+        // It now opens the course, so it moves first even when numbered
+        // folders ("01 Setup") sort ahead of an unnumbered "Introduction".
+        // Its subsections ("Introduction — Tools") follow it in depth-first
+        // order, up to the next top-level section, and move with it.
+        let start = target - 1;
+        let end = (start + 1..self.sections.len()).find(|&i| self.top_level[i]).unwrap_or(self.sections.len());
+        self.sections[..end].rotate_right(end - start);
+        self.top_level[..end].rotate_right(end - start);
+        let section = &mut self.sections[0];
+        let rest = std::mem::take(&mut section.lessons);
+        section.lessons = root.lessons.into_iter().chain(rest).collect();
+        for (order, lesson) in section.lessons.iter_mut().enumerate() {
+            lesson.order = order;
+        }
+        for (order, section) in self.sections.iter_mut().enumerate() {
+            section.order = order;
+        }
+        true
     }
 }
 
@@ -436,6 +550,7 @@ pub(crate) fn build_course(root_name: &str, children: &[SourceEntry], root_uri: 
         course_resources: Vec::new(),
         order_names: Vec::new(),
         positional: false,
+        top_level: Vec::new(),
     };
 
     // Unwrap "React Course/React Course/01 Intro/…": while the root holds no
@@ -461,13 +576,14 @@ pub(crate) fn build_course(root_name: &str, children: &[SourceEntry], root_uri: 
 
     let title = clean_course_title(root_name);
     if root_has_lessons {
-        if builder.sections.len() > 1 {
+        if builder.sections.len() == 1 {
+            builder.sections[0].title = title.clone();
+        } else if !builder.merge_root_into_intro() {
             builder.sections[0].title = "Introduction".to_string();
             confidence_reasons.push("Mixed flat and nested structure detected".to_string());
-        } else {
-            builder.sections[0].title = title.clone();
         }
     }
+    dedupe_titles(&mut builder.sections);
 
     let total_video_count: usize = builder.sections.iter().map(|s| s.lessons.len()).sum();
     let order_names: Vec<&str> = builder.order_names.iter().map(String::as_str).collect();
