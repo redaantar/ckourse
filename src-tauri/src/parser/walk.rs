@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::Path;
 
 use super::classify::{ext_of, is_ignored_entry};
-use super::tree::{MPEG_TS_MIME, TYPESCRIPT_MIME};
+use super::tree::{SNIFFED_MPEG_TS_MIME, TYPESCRIPT_MIME};
 use super::SourceEntry;
 
 /// Deepest folder level read below the course root. Real courses rarely go
@@ -76,7 +76,7 @@ fn local_mime(path: &Path, name: &str) -> String {
     if ext_of(name) != "ts" {
         return String::new();
     }
-    let mime = if is_mpeg_ts_file(path) { MPEG_TS_MIME } else { TYPESCRIPT_MIME };
+    let mime = if is_mpeg_ts_file(path) { SNIFFED_MPEG_TS_MIME } else { TYPESCRIPT_MIME };
     mime.to_string()
 }
 

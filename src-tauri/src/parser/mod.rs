@@ -929,6 +929,8 @@ mod tests {
     fn remote_ts_follows_mime_type_then_name_and_neighbours() {
         let mut drive = entry_tree("gdrive:", &["lesson.ts", "02 Intro.ts"]);
         drive[0].mime_type = "video/mp2t".to_string();
+        // A duration proves a recording, even under a code-ish name.
+        drive[0].duration_secs = 1200;
         drive[1].mime_type = "text/vnd.trolltech.linguist".to_string();
         let c = parse_source_tree("C", drive, "gdrive:root").unwrap();
         assert_eq!(c.total_video_count, 1, "Drive MIME decides");
@@ -990,6 +992,85 @@ mod tests {
         let titles = section_titles(&c);
         assert_eq!(titles.len(), 2);
         assert_ne!(titles[0], titles[1]);
+    }
+
+    #[test]
+    fn drive_typescript_reported_as_mp2t_is_code() {
+        // Drive types every ".ts" as video/mp2t; without a duration, code
+        // names stay code.
+        let mut drive = entry_tree("gdrive:", &["01 Intro.mp4", "index.ts", "types.ts", "02 Recording.ts"]);
+        for e in drive.iter_mut().skip(1) {
+            e.mime_type = "video/mp2t".to_string();
+        }
+        let c = parse_source_tree("C", drive, "gdrive:root").unwrap();
+        // "02 Recording.ts" sits beside TypeScript and has no duration: code too.
+        assert_eq!(c.total_video_count, 1);
+        assert_eq!(c.resources.len(), 3);
+        assert!(c.resources.iter().all(|r| matches!(r.resource_type, ResourceType::Code)));
+
+        // A lesson-like name with no code beside it is a recording.
+        let mut drive = entry_tree("gdrive:", &["01 Intro.mp4", "02 Recording.ts"]);
+        drive[1].mime_type = "video/mp2t".to_string();
+        let c = parse_source_tree("C", drive, "gdrive:root").unwrap();
+        assert_eq!(c.total_video_count, 2);
+    }
+
+    #[test]
+    fn drive_mp2t_with_code_siblings_needs_a_duration() {
+        let mut drive = entry_tree("gdrive:", &["01 Intro.mp4", "02 Intro.ts", "03 Talk.ts", "package.json"]);
+        drive[1].mime_type = "video/mp2t".to_string();
+        drive[2].mime_type = "video/mp2t".to_string();
+        drive[2].duration_secs = 600;
+        let c = parse_source_tree("C", drive, "gdrive:root").unwrap();
+        assert_eq!(c.total_video_count, 2);
+        assert!(c.sections[0].lessons.iter().any(|l| l.video_path.ends_with("03 Talk.ts")));
+    }
+
+    #[test]
+    fn local_sniffed_mpeg_ts_is_final_whatever_its_name() {
+        let base = std::env::temp_dir().join("ckourse_ts_sniff_final");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("index.ts"), mpeg_ts_bytes()).unwrap();
+        fs::write(base.join("package.json"), b"{}").unwrap();
+        let c = parse_folder(&base).unwrap();
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(c.total_video_count, 1);
+    }
+
+    #[test]
+    fn parity_parent_subtitles_reach_per_lesson_folders() {
+        let c = parse_both(
+            "per_lesson_parent_subs",
+            "Course",
+            &[
+                "01 First/video.mp4",
+                "02 Second/video.mp4",
+                "03 Third/video.mp4",
+                "Subtitles/English/01 First.srt",
+                "Subtitles/English/02 Second.srt",
+                "Subtitles/English/03 Third.srt",
+            ],
+        );
+        assert_eq!(section_titles(&c), vec!["Course"]);
+        for (lesson, name) in c.sections[0].lessons.iter().zip(["01 First", "02 Second", "03 Third"]) {
+            assert_eq!(lesson.subtitles.len(), 1, "{}", lesson.title);
+            assert!(lesson.subtitles[0].path.ends_with(&format!("Subtitles/English/{name}.srt")));
+            assert!(!lesson.subtitles[0].is_positional_match);
+        }
+    }
+
+    #[test]
+    fn parity_mirrored_subtitle_folders_reach_per_lesson_folders() {
+        let c = parse_both(
+            "per_lesson_mirrored_subs",
+            "Course",
+            &["01 First/video.mp4", "02 Second/video.mp4", "Subtitles/01 First/video.srt", "Subtitles/02 Second/video.srt"],
+        );
+        for (lesson, name) in c.sections[0].lessons.iter().zip(["01 First", "02 Second"]) {
+            assert_eq!(lesson.subtitles.len(), 1, "{}", lesson.title);
+            assert!(lesson.subtitles[0].path.ends_with(&format!("Subtitles/{name}/video.srt")));
+        }
     }
 }
 

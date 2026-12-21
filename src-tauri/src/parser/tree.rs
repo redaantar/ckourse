@@ -42,8 +42,11 @@ fn has_video_ext(name: &str) -> bool {
     !ext.is_empty() && is_lesson_video(&format!("lesson.{ext}"))
 }
 
-/// MIME type `walk.rs` gives a local ".ts" file whose bytes are MPEG-TS.
-pub(crate) const MPEG_TS_MIME: &str = "video/mp2t";
+/// MIME type `walk.rs` gives a local ".ts" file whose bytes are MPEG-TS: a
+/// verdict from the bytes, so unlike Drive's plain `video/mp2t` it is final.
+pub(crate) const SNIFFED_MPEG_TS_MIME: &str = "video/mp2t+sniffed";
+/// What Drive reports for any ".ts", recording or TypeScript.
+const MPEG_TS_MIME: &str = "video/mp2t";
 /// MIME type `walk.rs` gives a local ".ts" file that is TypeScript source.
 pub(crate) const TYPESCRIPT_MIME: &str = "text/typescript";
 
@@ -72,11 +75,19 @@ fn is_code_ts_name(name: &str) -> bool {
 /// Whether a ".ts" file is an MPEG-TS video. Local files were sniffed by
 /// `walk.rs` and carry the verdict as their MIME type; Drive reports one; a
 /// bare SFTP/WebDAV/S3 listing is judged by its name and its neighbours.
+///
+/// Drive types every ".ts" as `video/mp2t`, TypeScript included, so that MIME
+/// type alone settles nothing: a real recording also has a duration (Drive's
+/// videoMediaMetadata), else the name and neighbours decide as for a bare
+/// listing. Local entries never reach that case: their sniffed MIME is final.
 fn is_mpeg_ts(e: &SourceEntry, siblings: &[SourceEntry]) -> bool {
-    if !e.mime_type.is_empty() {
-        return e.mime_type.starts_with("video/");
+    let looks_like_lesson =
+        || !is_code_ts_name(&e.name) && !siblings.iter().any(|s| !s.is_folder && !std::ptr::eq(s, e) && is_code_sibling(s));
+    match e.mime_type.as_str() {
+        "" => looks_like_lesson(),
+        MPEG_TS_MIME => e.duration_secs > 0 || looks_like_lesson(),
+        mime => mime.starts_with("video/"),
     }
-    !is_code_ts_name(&e.name) && !siblings.iter().any(|s| !s.is_folder && !std::ptr::eq(s, e) && is_code_sibling(s))
 }
 
 /// `siblings` is the folder listing `e` belongs to.
@@ -409,8 +420,28 @@ impl Builder {
     /// Lessons of a per-lesson-folder section: each subfolder's video, titled
     /// by its folder when the video name is generic, with that folder's
     /// subtitles and files.
-    fn build_lesson_folders(&mut self, units: &[LessonFolder]) -> Vec<ParsedLesson> {
+    ///
+    /// `parent_subs` are the subtitles of the folder holding the lesson
+    /// folders ("Subtitles/English/01 First.srt" beside "01 First/video.mp4"):
+    /// matched against the lesson folder names, since the video names are
+    /// generic. `routed` holds those its subtitle folder mirrors per lesson
+    /// folder ("Subtitles/01 First/video.srt").
+    fn build_lesson_folders(
+        &mut self,
+        units: &[LessonFolder],
+        parent_subs: &[SubInput],
+        routed: &mut HashMap<String, Vec<SubInput>>,
+    ) -> Vec<ParsedLesson> {
         let videos: Vec<&str> = units.iter().map(|u| u.view.lessons[0].name.as_str()).collect();
+        // "01 First" + the video's extension, so subtitle matching sees a
+        // lesson file name: "01 First.mp4" ↔ "01 First.srt".
+        let folder_lessons: Vec<String> = units
+            .iter()
+            .map(|u| format!("{}.{}", u.folder.name, ext_of(&u.view.lessons[0].name)))
+            .collect();
+        let folder_lessons: Vec<&str> = folder_lessons.iter().map(String::as_str).collect();
+        let mut parent_matches =
+            if parent_subs.is_empty() { vec![Vec::new(); units.len()] } else { self.match_subs(&folder_lessons, parent_subs) };
         let stems: Vec<String> = videos.iter().map(|v| stem_of(v)).collect();
         let identical = stems.iter().all(|s| *s == stems[0]);
         let video_titles = clean_lesson_titles(&videos);
@@ -421,8 +452,10 @@ impl Builder {
             .enumerate()
             .map(|(order, u)| {
                 let video = u.view.lessons[0];
-                let (subs, _) = gather_subs(&u.view, Vec::new());
-                let subtitles = self.match_subs(&[video.name.as_str()], &subs).pop().unwrap_or_default();
+                let inherited = routed.remove(&u.folder.name.to_lowercase()).unwrap_or_default();
+                let (subs, _) = gather_subs(&u.view, inherited);
+                let mut subtitles = self.match_subs(&[video.name.as_str()], &subs).pop().unwrap_or_default();
+                subtitles.append(&mut parent_matches[order]);
                 let title = if identical || is_generic_stem(&stems[order]) {
                     clean_section_title(&u.folder.name)
                 } else {
@@ -466,7 +499,7 @@ impl Builder {
         let mut extras: Vec<ParsedResource> = v.res_folders.iter().flat_map(|f| folder_resources(f)).collect();
 
         if let Some(units) = lesson_folders(&v, self.kind) {
-            let lessons = self.build_lesson_folders(&units);
+            let lessons = self.build_lesson_folders(&units, &subs, &mut routed);
             self.push_section(path, lessons);
             extras.splice(0..0, v.resource_files(is_root).iter().filter_map(|f| make_resource(f, false)));
             self.place_extras(extras, first_section, is_root);
