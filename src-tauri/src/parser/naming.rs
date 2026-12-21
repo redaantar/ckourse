@@ -12,7 +12,7 @@ pub(crate) const ACRONYMS: &[&str] = &[
     "DevOps", "CI", "CD", "IDE", "npm", "TS", "JS", "JSX", "TSX", "AI", "ML", "LLM", "NLP", "RAG",
     "UI", "UX", "OOP", "TDD", "DDD", "PHP", "SEO", "VPN", "XSS", "CSRF", "gRPC", "WASM", "SPA",
     "SSR", "PWA", "GUI", "SaaS", "IoT", "SQLite", "2D", "3D", "VR", "AR", "K8s", "OS", "QA", "ES6",
-    "HTML5", "CSS3", "UTF",
+    "HTML5", "CSS3", "UTF", "2FA", "MFA", "OTP", "SSO",
 ];
 
 #[derive(Clone, Debug)]
@@ -418,6 +418,14 @@ fn strip_ext(name: &str) -> String {
     }
     name.to_string()
 }
+fn strip_any_final_extension(name: &str) -> &str {
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if (2..=5).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return stem;
+        }
+    }
+    name
+}
 fn strip_ids(s: &str) -> String {
     let mut out = s.to_string();
     if let Some(end) = out.rfind(']') {
@@ -553,7 +561,7 @@ pub(crate) fn clean_display_name(name: &str) -> String {
     normalize_title(&clean_base(name, false))
 }
 pub(crate) fn clean_lesson_title(filename: &str) -> String {
-    clean_display_name(filename)
+    clean_display_name(strip_any_final_extension(filename))
 }
 pub(crate) fn strip_leading_number(name: &str) -> String {
     let s = name.trim();
@@ -586,7 +594,7 @@ pub(crate) fn strip_leading_number(name: &str) -> String {
             while i < c.len() && c[i].is_whitespace() {
                 i += 1
             }
-            if let Some((_, e)) = number_at(&c, i) {
+            if let Some((number, e)) = number_at(&c, i) {
                 if e < c.len() && c[e].is_alphanumeric() {
                     return s.to_string();
                 }
@@ -597,7 +605,7 @@ pub(crate) fn strip_leading_number(name: &str) -> String {
                 return if i < c.len() {
                     c[i..].iter().collect()
                 } else {
-                    s.to_string()
+                    format!("{p} {number}")
                 };
             }
         }
@@ -630,6 +638,9 @@ pub(crate) fn strip_leading_number(name: &str) -> String {
             }
             while p < c.len() && (c[p].is_whitespace() || "-._:".contains(c[p])) {
                 p += 1;
+            }
+            if p == c.len() {
+                return s.to_string();
             }
             return c[p..].iter().collect();
         }
@@ -1007,7 +1018,7 @@ pub(crate) fn clean_lesson_titles(file_names: &[&str]) -> Vec<String> {
     let mut raw: Vec<String> = file_names
         .iter()
         .map(|n| {
-            let mut s = clean_base(n, false);
+            let mut s = clean_base(strip_any_final_extension(n), false);
             s = strip_quality_tags(&s);
             s
         })
@@ -1024,6 +1035,17 @@ pub(crate) fn clean_section_title(folder_name: &str) -> String {
     clean_display_name(folder_name)
 }
 pub(crate) fn clean_resource_title(file_name: &str) -> String {
+    const SOURCE_EXTENSIONS: &[&str] = &[
+        "rs", "py", "js", "ts", "tsx", "jsx", "go", "java", "kt", "c", "cpp", "h", "cs", "rb",
+        "php", "swift", "sql", "sh", "ipynb", "json", "toml", "yaml", "yml", "css", "scss", "html",
+    ];
+    if file_name.rsplit_once('.').is_some_and(|(_, ext)| {
+        SOURCE_EXTENSIONS
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    }) {
+        return file_name.to_string();
+    }
     clean_display_name(file_name)
 }
 
@@ -1095,7 +1117,7 @@ mod tests {
         );
         assert_eq!(
             clean_lesson_titles(&["第1课.mp4", "第2课.mp4", "第3课.mp4"]),
-            vec!["", "", ""]
+            vec!["第1课", "第2课", "第3课"]
         );
     }
 
@@ -1155,6 +1177,34 @@ mod tests {
     fn title_cleanup_preserves_vs_and_digit_acronyms() {
         assert_eq!(clean_lesson_title("React vs Vue.mp4"), "React vs Vue");
         assert_eq!(clean_lesson_title("2FA Setup.mp4"), "2FA Setup");
+    }
+
+    #[test]
+    fn media_extensions_and_keyword_only_titles_are_cleaned() {
+        assert_eq!(
+            clean_lesson_titles(&["Lesson 01.mp3", "Lesson 02.mp3", "Lesson 10.mp3"]),
+            vec!["Lesson 1", "Lesson 2", "Lesson 10"]
+        );
+        assert_eq!(clean_lesson_title("第3课.mp4"), "第3课");
+        assert_eq!(clean_lesson_title("Lesson 3"), "Lesson 3");
+    }
+
+    #[test]
+    fn source_resource_names_keep_their_extensions() {
+        assert_eq!(clean_resource_title("main.rs"), "main.rs");
+        assert_eq!(clean_resource_title("Cargo.toml"), "Cargo.toml");
+        assert_eq!(clean_resource_title("App.tsx"), "App.tsx");
+        assert_eq!(clean_resource_title("Guide.pdf"), "Guide");
+        assert_eq!(clean_resource_title("Archive.zip"), "Archive");
+    }
+
+    #[test]
+    fn digit_acronyms_are_canonicalized_in_kebab_names() {
+        assert_eq!(
+            clean_lesson_title("03_3d-plots-and-2fa.mp4"),
+            "3D Plots and 2FA"
+        );
+        assert_eq!(clean_lesson_title("mfa-otp-sso.mp4"), "MFA OTP SSO");
     }
 
     #[test]
