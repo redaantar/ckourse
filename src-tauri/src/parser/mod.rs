@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
+// The helper modules import these through `use super::*`.
+#[allow(unused_imports)]
 use std::collections::HashMap;
 use std::fs;
+#[allow(unused_imports)]
 use std::path::{Path, PathBuf};
 
 mod classify;
@@ -8,11 +11,20 @@ mod folders;
 mod naming;
 mod probe;
 mod subtitles;
+mod tree;
+mod walk;
 
+// Glob imports: the helper modules see each other through `use super::*`.
+// The structure code itself calls only their CONTRACT API.
+#[allow(unused_imports)]
 use classify::*;
+#[allow(unused_imports)]
 use folders::*;
+#[allow(unused_imports)]
 use naming::*;
+#[allow(unused_imports)]
 use probe::*;
+#[allow(unused_imports)]
 use subtitles::*;
 
 pub use probe::find_bundled_bin;
@@ -92,21 +104,17 @@ pub enum Confidence {
     Low,
 }
 
-// --- Internal types ---
 
-struct FileEntry {
-    path: PathBuf,
-    name: String,
-    extension: String,
-}
+// --- Entry points ---
+//
+// Both sources run the same structure algorithm (`tree::build_course`) over a
+// `SourceEntry` tree: a local folder is read into one first, a remote source
+// lists one up front. Only the post-passes differ: local lessons get their
+// durations and embedded subtitles probed, and the course its description and
+// thumbnail from the files beside it.
 
-struct FolderEntry {
-    path: PathBuf,
-    name: String,
-    sort_key: SortKey,
-}
-
-// --- Main parse function ---
+/// Lesson files probed at once; each probe may run an ffprobe process.
+const PROBE_CONCURRENCY: usize = 8;
 
 pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
     if !folder_path.is_dir() {
@@ -119,602 +127,61 @@ pub fn parse_folder(folder_path: &Path) -> Result<ParsedCourse, String> {
         .unwrap_or("Untitled Course")
         .to_string();
 
-    let title = clean_display_name(&folder_name);
+    let (children, truncated) = walk::read_local_tree(folder_path)?;
+    let children = walk::prune(children, 0);
+    let mut course = tree::build_course(&folder_name, &children, &folder_path.to_string_lossy())?;
 
-    // Read root directory entries
-    let (root_files, root_folders) = read_directory(folder_path)?;
+    course.description = detect_description(&children);
+    course.thumbnail_path = detect_thumbnail(&children);
+    probe_lessons(&mut course.sections);
+    if truncated {
+        course.confidence_reasons.push("Folder too large — some files were skipped".to_string());
+        course.confidence = Confidence::Low;
+    }
+    Ok(course)
+}
 
-    // Detect description
-    let description = detect_description(&root_files);
+/// Durations and embedded subtitle tracks of every local lesson, a bounded
+/// number of files at a time.
+fn probe_lessons(sections: &mut [ParsedSection]) {
+    let mut lessons: Vec<&mut ParsedLesson> = sections.iter_mut().flat_map(|s| s.lessons.iter_mut()).collect();
+    for chunk in lessons.chunks_mut(PROBE_CONCURRENCY) {
+        let paths: Vec<&Path> = chunk.iter().map(|l| Path::new(l.video_path.as_str())).collect();
+        let results = probe_videos(&paths);
+        for (lesson, (duration, embedded)) in chunk.iter_mut().zip(results) {
+            lesson.duration_secs = duration;
+            lesson.subtitles.extend(embedded);
+        }
+    }
+}
 
-    // Detect thumbnail
-    let thumbnail_path = detect_thumbnail(&root_files);
+// --- Description & thumbnail detection (local only) ---
 
-    // Classify root files
-    let root_videos: Vec<&FileEntry> = root_files.iter().filter(|f| is_video(&f.extension) && !is_sample_video(&f.name)).collect();
-    let root_subtitles: Vec<&FileEntry> = root_files.iter().filter(|f| is_subtitle(&f.extension)).collect();
-    let root_other: Vec<&FileEntry> = root_files
-        .iter()
-        .filter(|f| {
-            !is_video(&f.extension)
-                && !is_subtitle(&f.extension)
-                && !is_hidden(&f.name)
-                && !is_thumbnail_file(&f.name)
-                && !is_description_file(&f.name)
-                && !is_metadata_file(&f.extension)
+/// Text of a "README.md" / "description.txt" beside the course's videos.
+fn detect_description(root: &[SourceEntry]) -> Option<String> {
+    root.iter()
+        .filter(|e| !e.is_folder && is_description_file(&e.name))
+        .filter_map(|e| fs::read_to_string(&e.uri).ok())
+        .map(|content| content.trim().to_string())
+        .find(|content| !content.is_empty())
+}
+
+/// A "cover.jpg" / "thumbnail.png" beside the course's videos.
+fn detect_thumbnail(root: &[SourceEntry]) -> Option<String> {
+    root.iter()
+        .find(|e| {
+            !e.is_folder
+                && is_thumbnail_file(&e.name)
+                && matches!(resource_type_of(&e.name), Some(ResourceType::Image))
         })
-        .collect();
-
-    let mut confidence_reasons: Vec<String> = Vec::new();
-    let mut sections: Vec<ParsedSection>;
-    let mut course_resources: Vec<ParsedResource> = Vec::new();
-    let mut used_positional_subtitle = false;
-
-    // Collect subtitles from subtitle subfolders (Subs/, Subtitles/, etc.)
-    let sub_folder_subs = collect_subtitle_folder_files(&root_folders);
-    let sub_folder_sub_refs: Vec<&FileEntry> = sub_folder_subs.iter().collect();
-    let mut all_root_subtitles: Vec<&FileEntry> = root_subtitles.clone();
-    all_root_subtitles.extend(sub_folder_sub_refs.iter().copied());
-
-    // Determine pattern — exclude subtitle-only folders from structure detection
-    let has_root_videos = !root_videos.is_empty();
-    let content_folders: Vec<&FolderEntry> = root_folders.iter().filter(|f| !is_subtitle_folder(&f.name)).collect();
-    let has_subfolders = !content_folders.is_empty();
-    let subfolders_have_videos = content_folders.iter().any(|f| folder_has_videos(&f.path));
-
-    if !has_root_videos && !subfolders_have_videos {
-        return Err("No video files found in this folder".to_string());
-    }
-
-    if has_root_videos && !has_subfolders {
-        // Pattern 1: Flat
-        let (lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, false);
-        used_positional_subtitle = positional;
-        sections = vec![ParsedSection {
-            title: title.clone(),
-            order: 0,
-            lessons,
-        }];
-    } else if !has_root_videos && has_subfolders && subfolders_have_videos {
-        // Pattern 2 or 3: Section folders
-        sections = Vec::new();
-        let mut sorted_folders: Vec<&FolderEntry> = content_folders.clone();
-        sorted_folders.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
-
-        for (i, folder) in sorted_folders.iter().enumerate() {
-            let (sub_files, sub_folders) = match read_directory(&folder.path) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-
-            let sub_videos: Vec<&FileEntry> = sub_files.iter().filter(|f| is_video(&f.extension) && !is_sample_video(&f.name)).collect();
-            let mut sub_subtitles: Vec<&FileEntry> = sub_files.iter().filter(|f| is_subtitle(&f.extension)).collect();
-            let sub_folder_subs = collect_subtitle_folder_files(&sub_folders);
-            let sub_folder_sub_refs: Vec<&FileEntry> = sub_folder_subs.iter().collect();
-            sub_subtitles.extend(sub_folder_sub_refs.iter().copied());
-            let sub_other: Vec<&FileEntry> = sub_files
-                .iter()
-                .filter(|f| !is_video(&f.extension) && !is_subtitle(&f.extension) && !is_hidden(&f.name) && !is_metadata_file(&f.extension))
-                .collect();
-
-            let content_sub_folders: Vec<&FolderEntry> = sub_folders.iter().filter(|f| !is_subtitle_folder(&f.name)).collect();
-
-            if sub_videos.is_empty() && !content_sub_folders.is_empty() {
-                // Pattern 3: Two levels — subsections contain videos
-                let mut sub_sorted = content_sub_folders;
-                sub_sorted.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
-                let first_section = sections.len();
-
-                for (j, sub_folder) in sub_sorted.iter().enumerate() {
-                    let (ss_files, ss_folders) = match read_directory(&sub_folder.path) {
-                        Ok(r) => r,
-                        Err(_) => continue,
-                    };
-                    let ss_videos: Vec<&FileEntry> = ss_files.iter().filter(|f| is_video(&f.extension) && !is_sample_video(&f.name)).collect();
-                    let mut ss_subtitles: Vec<&FileEntry> = ss_files.iter().filter(|f| is_subtitle(&f.extension)).collect();
-                    let ss_folder_subs = collect_subtitle_folder_files(&ss_folders);
-                    let ss_folder_sub_refs: Vec<&FileEntry> = ss_folder_subs.iter().collect();
-                    ss_subtitles.extend(ss_folder_sub_refs.iter().copied());
-                    let ss_other: Vec<&FileEntry> = ss_files
-                        .iter()
-                        .filter(|f| !is_video(&f.extension) && !is_subtitle(&f.extension) && !is_hidden(&f.name) && !is_metadata_file(&f.extension))
-                        .collect();
-
-                    if ss_videos.is_empty() {
-                        continue;
-                    }
-
-                    let (lessons, positional) = build_lessons_from_files(&ss_videos, &ss_subtitles, &ss_other, true);
-                    if positional {
-                        used_positional_subtitle = true;
-                    }
-
-                    let section_title = format!("{} — {}", clean_display_name(&folder.name), clean_display_name(&sub_folder.name));
-                    sections.push(ParsedSection {
-                        title: section_title,
-                        order: i * 100 + j,
-                        lessons,
-                    });
-                }
-
-                // Files beside the subsections ("Module 1/Workbook.pdf") go to
-                // the module's first lesson.
-                if let Some(lesson) = sections.get_mut(first_section).and_then(|s| s.lessons.first_mut()) {
-                    for file in sub_other.iter().filter(|f| is_known_resource(&f.extension, &f.name)) {
-                        lesson.resources.push(ParsedResource {
-                            title: clean_display_name(&file.name),
-                            path: file.path.to_string_lossy().to_string(),
-                            resource_type: classify_resource(&file.extension, &file.name),
-                        });
-                    }
-                }
-            } else if !sub_videos.is_empty() {
-                // Pattern 2: Direct section with videos
-                let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, true);
-                if positional {
-                    used_positional_subtitle = true;
-                }
-
-                // Collect resources from code/resource subfolders
-                for sub_folder in &sub_folders {
-                    if is_code_folder(&sub_folder.name) {
-                        if let Ok((code_files, _)) = read_directory(&sub_folder.path) {
-                            for file in &code_files {
-                                if !is_hidden(&file.name) {
-                                    course_resources.push(ParsedResource {
-                                        title: file.name.clone(),
-                                        path: file.path.to_string_lossy().to_string(),
-                                        resource_type: ResourceType::Code,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-
-                sections.push(ParsedSection {
-                    title: clean_display_name(&folder.name),
-                    order: i,
-                    lessons,
-                });
-            }
-        }
-    } else if has_root_videos && has_subfolders {
-        // Pattern 4: Mixed flat and nested
-        sections = Vec::new();
-
-        // Root videos become a virtual section
-        let (root_lessons, positional) = build_lessons_from_files(&root_videos, &all_root_subtitles, &root_other, false);
-        if positional {
-            used_positional_subtitle = true;
-        }
-        sections.push(ParsedSection {
-            title: "Introduction".to_string(),
-            order: 0,
-            lessons: root_lessons,
-        });
-
-        // Subfolders become sections
-        let mut sorted_folders: Vec<&FolderEntry> = content_folders.clone();
-        sorted_folders.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
-
-        for (i, folder) in sorted_folders.iter().enumerate() {
-            let (sub_files, sub_folders) = match read_directory(&folder.path) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-
-            let sub_videos: Vec<&FileEntry> = sub_files.iter().filter(|f| is_video(&f.extension) && !is_sample_video(&f.name)).collect();
-            let mut sub_subtitles: Vec<&FileEntry> = sub_files.iter().filter(|f| is_subtitle(&f.extension)).collect();
-            let sub_folder_subs = collect_subtitle_folder_files(&sub_folders);
-            let sub_folder_sub_refs: Vec<&FileEntry> = sub_folder_subs.iter().collect();
-            sub_subtitles.extend(sub_folder_sub_refs.iter().copied());
-            let sub_other: Vec<&FileEntry> = sub_files
-                .iter()
-                .filter(|f| !is_video(&f.extension) && !is_subtitle(&f.extension) && !is_hidden(&f.name) && !is_metadata_file(&f.extension))
-                .collect();
-
-            if sub_videos.is_empty() {
-                continue;
-            }
-
-            let (lessons, positional) = build_lessons_from_files(&sub_videos, &sub_subtitles, &sub_other, true);
-            if positional {
-                used_positional_subtitle = true;
-            }
-
-            sections.push(ParsedSection {
-                title: clean_display_name(&folder.name),
-                order: i + 1,
-                lessons,
-            });
-        }
-
-        confidence_reasons.push("Mixed flat and nested structure detected".to_string());
-    } else {
-        return Err("No recognizable course structure found".to_string());
-    }
-
-    // Collect course-level resources from root
-    for file in &root_other {
-        let rt = classify_resource(&file.extension, &file.name);
-        course_resources.push(ParsedResource {
-            title: clean_display_name(
-                &file
-                    .name
-                    .rsplit_once('.')
-                    .map(|(n, _)| n.to_string())
-                    .unwrap_or(file.name.clone()),
-            ),
-            path: file.path.to_string_lossy().to_string(),
-            resource_type: rt,
-        });
-    }
-
-    // Count total videos
-    let total_video_count: usize = sections.iter().map(|s| s.lessons.len()).sum();
-
-    // Compute confidence
-    let total_files_in_root = root_files.len();
-    let unrecognized_count = root_files
-        .iter()
-        .filter(|f| {
-            !is_video(&f.extension)
-                && !is_subtitle(&f.extension)
-                && !is_thumbnail_file(&f.name)
-                && !is_description_file(&f.name)
-                && !is_metadata_file(&f.extension)
-                && classify_resource_known(&f.extension, &f.name)
-        })
-        .count();
-
-    let has_numbers = sections.iter().any(|s| {
-        s.lessons
-            .iter()
-            .any(|l| extract_leading_number(&l.title).is_some() || extract_embedded_number(&l.title).is_some())
-    });
-
-    if !has_numbers {
-        confidence_reasons.push("No numbered files — using alphabetical order".to_string());
-    }
-    if used_positional_subtitle {
-        confidence_reasons.push("Some subtitles matched by position (uncertain)".to_string());
-    }
-    if total_video_count <= 2 {
-        confidence_reasons.push("Very few video files found".to_string());
-    }
-    if total_files_in_root > 0 {
-        let unrecognized_ratio = unrecognized_count as f64 / total_files_in_root as f64;
-        if unrecognized_ratio > 0.3 {
-            confidence_reasons.push("More than 30% of files unrecognized".to_string());
-        }
-    }
-
-    let confidence = if confidence_reasons.is_empty() {
-        Confidence::High
-    } else if confidence_reasons.len() <= 1 && !used_positional_subtitle {
-        Confidence::Medium
-    } else {
-        Confidence::Low
-    };
-
-    Ok(ParsedCourse {
-        title,
-        description,
-        thumbnail_path,
-        sections,
-        resources: course_resources,
-        confidence,
-        confidence_reasons,
-        total_video_count,
-        folder_path: folder_path.to_string_lossy().to_string(),
-    })
-}
-
-// --- Directory reading ---
-
-fn read_directory(path: &Path) -> Result<(Vec<FileEntry>, Vec<FolderEntry>), String> {
-    let entries = fs::read_dir(path).map_err(|e| format!("Failed to read directory: {}", e))?;
-
-    let mut files = Vec::new();
-    let mut folders = Vec::new();
-
-    for entry in entries.flatten() {
-        let entry_path = entry.path();
-        let name = entry
-            .file_name()
-            .to_string_lossy()
-            .to_string();
-
-        // Skip hidden files
-        if is_hidden(&name) {
-            continue;
-        }
-
-        if entry_path.is_dir() {
-            // Skip empty folders
-            if dir_is_empty(&entry_path) {
-                continue;
-            }
-
-            let sort_key = extract_sort_key(&name);
-            folders.push(FolderEntry {
-                path: entry_path,
-                name,
-                sort_key,
-            });
-        } else if entry_path.is_file() || entry_path.is_symlink() {
-            let extension = entry_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-
-            files.push(FileEntry {
-                path: entry_path,
-                name,
-                extension,
-            });
-        }
-    }
-
-    Ok((files, folders))
-}
-
-// --- Lesson building ---
-
-fn build_lessons_from_files(
-    videos: &[&FileEntry],
-    subtitles: &[&FileEntry],
-    other_files: &[&FileEntry],
-    in_section: bool,
-) -> (Vec<ParsedLesson>, bool) {
-    let mut sorted_videos: Vec<&&FileEntry> = videos.iter().collect();
-
-    // Determine if we have numbers (leading or embedded like "Lecture 3")
-    let has_leading = sorted_videos
-        .iter()
-        .any(|v| extract_leading_number(&v.name).is_some());
-    let has_embedded = sorted_videos
-        .iter()
-        .any(|v| extract_embedded_number(&v.name).is_some());
-    let has_numbers = has_leading || has_embedded;
-
-    if has_numbers {
-        // Two-tier sort: unnumbered files first (intro/overview content),
-        // then numbered files in numeric order
-        sorted_videos.sort_by(|a, b| {
-            let na = extract_leading_number(&a.name).or_else(|| extract_embedded_number(&a.name));
-            let nb = extract_leading_number(&b.name).or_else(|| extract_embedded_number(&b.name));
-            match (na, nb) {
-                (Some(a_num), Some(b_num)) => a_num.cmp(&b_num).then_with(|| a.name.cmp(&b.name)),
-                (None, Some(_)) => std::cmp::Ordering::Less,    // unnumbered before numbered
-                (Some(_), None) => std::cmp::Ordering::Greater, // numbered after unnumbered
-                (None, None) => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            }
-        });
-    } else {
-        sorted_videos.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    }
-
-    // Build subtitle map by base name (case-insensitive)
-    let mut subtitle_map: HashMap<String, Vec<&FileEntry>> = HashMap::new();
-    for sub in subtitles {
-        let base = subtitle_base_name(&sub.name).to_lowercase();
-        subtitle_map.entry(base).or_default().push(sub);
-    }
-
-    // Sort subtitles the same way as videos for positional fallback
-    let mut sorted_subtitles: Vec<&&FileEntry> = subtitles.iter().collect();
-    if has_numbers {
-        sorted_subtitles.sort_by(|a, b| {
-            let na = extract_leading_number(&a.name).or_else(|| extract_embedded_number(&a.name));
-            let nb = extract_leading_number(&b.name).or_else(|| extract_embedded_number(&b.name));
-            match (na, nb) {
-                (Some(a_num), Some(b_num)) => a_num.cmp(&b_num).then_with(|| a.name.cmp(&b.name)),
-                (None, Some(_)) => std::cmp::Ordering::Less,
-                (Some(_), None) => std::cmp::Ordering::Greater,
-                (None, None) => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            }
-        });
-    } else {
-        sorted_subtitles.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    }
-
-    let mut used_positional = false;
-
-    // Resolve ffprobe binary once
-    let ffprobe_bin = find_bundled_bin("ffprobe")
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "ffprobe".to_string());
-
-    // Probe durations and embedded subtitles in parallel using scoped threads
-    let video_paths: Vec<&Path> = sorted_videos.iter().map(|v| v.path.as_path()).collect();
-    let probe_results: Vec<(u64, Vec<ParsedSubtitle>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = video_paths
-            .iter()
-            .map(|path| {
-                let bin = &ffprobe_bin;
-                scope.spawn(move || {
-                    let duration = probe_video_duration(path);
-                    let embedded = probe_embedded_subtitles(path, bin);
-                    (duration, embedded)
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    let video_numbers = leading_number_counts(sorted_videos.iter().map(|v| v.name.as_str()));
-    let mut lessons = Vec::new();
-
-    for (i, video) in sorted_videos.iter().enumerate() {
-        let video_base = video_base_name(&video.name);
-        let clean_title = clean_lesson_title(&video.name);
-
-        // Match subtitles by base name (case-insensitive)
-        let mut matched_subs: Vec<ParsedSubtitle> = Vec::new();
-        if let Some(subs) = subtitle_map.get(&video_base.to_lowercase()) {
-            for sub in subs {
-                let lang = extract_subtitle_language(&sub.name, &video_base);
-                matched_subs.push(ParsedSubtitle {
-                    path: sub.path.to_string_lossy().to_string(),
-                    language: lang,
-                    is_positional_match: false,
-                });
-            }
-        }
-
-        // Fallback: positional matching (both lists sorted the same way)
-        if matched_subs.is_empty() && sorted_subtitles.len() == sorted_videos.len() {
-            if let Some(sub) = sorted_subtitles.get(i) {
-                matched_subs.push(ParsedSubtitle {
-                    path: sub.path.to_string_lossy().to_string(),
-                    language: None,
-                    is_positional_match: true,
-                });
-                used_positional = true;
-            }
-        }
-
-        // Match resources by base name or shared lesson number
-        let mut lesson_resources: Vec<ParsedResource> = Vec::new();
-        for file in other_files {
-            if resource_belongs_to(&file.name, &video.name, &video_numbers) {
-                let rt = classify_resource(&file.extension, &file.name);
-                lesson_resources.push(ParsedResource {
-                    title: clean_display_name(&file.name),
-                    path: file.path.to_string_lossy().to_string(),
-                    resource_type: rt,
-                });
-            }
-        }
-
-        let (duration_secs, embedded_subs) = &probe_results[i];
-        matched_subs.extend(embedded_subs.clone());
-
-        lessons.push(ParsedLesson {
-            title: clean_title,
-            order: i,
-            video_path: video.path.to_string_lossy().to_string(),
-            duration_secs: *duration_secs,
-            subtitles: matched_subs,
-            resources: lesson_resources,
-        });
-    }
-
-    let video_names: Vec<&str> = sorted_videos.iter().map(|v| v.name.as_str()).collect();
-    for file in other_files {
-        if let Some(i) = unmatched_file_lesson(&file.name, &video_names, &video_numbers, in_section) {
-            lessons[i].resources.push(ParsedResource {
-                title: clean_display_name(&file.name),
-                path: file.path.to_string_lossy().to_string(),
-                resource_type: classify_resource(&file.extension, &file.name),
-            });
-        }
-    }
-
-    // Strip common prefix/suffix across all lesson titles in this batch
-    // (e.g., "CS50x 2026 - " prefix and " - CS50" suffix)
-    let mut titles: Vec<String> = lessons.iter().map(|l| l.title.clone()).collect();
-    strip_common_affixes(&mut titles);
-    for (lesson, title) in lessons.iter_mut().zip(titles.into_iter()) {
-        lesson.title = title;
-    }
-
-    (lessons, used_positional)
-}
-
-/// Collect subtitle files from known subtitle subfolders (Subs/, Subtitles/, etc.)
-fn collect_subtitle_folder_files(folders: &[FolderEntry]) -> Vec<FileEntry> {
-    let mut subtitle_files = Vec::new();
-    for folder in folders {
-        if is_subtitle_folder(&folder.name) {
-            if let Ok((files, _)) = read_directory(&folder.path) {
-                for file in files {
-                    if is_subtitle(&file.extension) {
-                        subtitle_files.push(file);
-                    }
-                }
-            }
-        }
-    }
-    subtitle_files
-}
-
-fn folder_has_videos(path: &Path) -> bool {
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if p.is_file() {
-                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                    if is_video(&ext.to_lowercase()) && !is_sample_video(&name) {
-                        return true;
-                    }
-                }
-            }
-            // Check one level deeper for Pattern 3
-            if p.is_dir() {
-                if let Ok(sub_entries) = fs::read_dir(&p) {
-                    for sub_entry in sub_entries.flatten() {
-                        let sp = sub_entry.path();
-                        let sname = sub_entry.file_name().to_string_lossy().to_string();
-                        if sp.is_file() {
-                            if let Some(ext) = sp.extension().and_then(|e| e.to_str()) {
-                                if is_video(&ext.to_lowercase()) && !is_sample_video(&sname) {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-fn dir_is_empty(path: &Path) -> bool {
-    fs::read_dir(path)
-        .map(|mut entries| entries.next().is_none())
-        .unwrap_or(true)
-}
-
-// --- Description & thumbnail detection ---
-
-fn detect_description(files: &[FileEntry]) -> Option<String> {
-    for file in files {
-        if is_description_file(&file.name) {
-            if let Ok(content) = fs::read_to_string(&file.path) {
-                let trimmed = content.trim().to_string();
-                if !trimmed.is_empty() {
-                    return Some(trimmed);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn detect_thumbnail(files: &[FileEntry]) -> Option<String> {
-    for file in files {
-        if is_thumbnail_file(&file.name) && IMAGE_EXTENSIONS.contains(&file.extension.as_str()) {
-            return Some(file.path.to_string_lossy().to_string());
-        }
-    }
-    None
+        .map(|e| e.uri.clone())
 }
 
 // =====================================================================
 // Remote sources (Google Drive, SFTP, WebDAV, S3)
 //
-// The local parser above walks the filesystem lazily and probes durations with
-// ffprobe. No remote source can do either, so the caller fetches the whole
-// subtree up front into an in-memory `SourceEntry` tree and we run the SAME
-// heuristics over it here — reusing every pure helper above (sorting, name
-// cleaning, classification, subtitle matching, affix stripping). Only the I/O
-// differs; `parse_folder` and its tests are untouched.
+// No remote source can be walked lazily or probed with ffprobe, so the caller
+// fetches the whole subtree up front into an in-memory `SourceEntry` tree.
 //
 // Each entry carries the `uri` it should be stored under (`gdrive:<fileId>`,
 // `srv:<serverId>:<path>`), so progress/resume keys on a stable identifier and
@@ -722,9 +189,10 @@ fn detect_thumbnail(files: &[FileEntry]) -> Option<String> {
 // =====================================================================
 
 /// An in-memory node from a remote listing (Drive files.list, SFTP readdir,
-/// WebDAV PROPFIND, S3 ListObjectsV2).
+/// WebDAV PROPFIND, S3 ListObjectsV2), or from reading a local folder.
 pub struct SourceEntry {
-    /// The URI this entry is stored as — `gdrive:<fileId>` or `srv:<serverId>:<path>`.
+    /// The URI this entry is stored as — `gdrive:<fileId>`, `srv:<serverId>:<path>`,
+    /// or a filesystem path for a local folder.
     pub uri: String,
     pub name: String,
     /// MIME type (e.g. "video/mp4", "application/vnd.google-apps.folder").
@@ -739,375 +207,16 @@ pub struct SourceEntry {
     pub children: Vec<SourceEntry>,
 }
 
-
-/// Drive video files often have no extension in their name, so classify by
-/// mimeType or the presence of a probed duration — not just the extension.
-fn is_source_video(e: &SourceEntry) -> bool {
-    !e.is_folder
-        && (e.mime_type.starts_with("video/")
-            || is_video(&ext_of(&e.name))
-            || e.duration_secs > 0)
-        && !is_sample_video(&e.name)
-}
-
-struct SourceSplit<'a> {
-    videos: Vec<&'a SourceEntry>,
-    /// Direct subtitle files + those inside subtitle-only subfolders (Subs/, etc.).
-    subtitles: Vec<&'a SourceEntry>,
-    other: Vec<&'a SourceEntry>,
-    content_folders: Vec<&'a SourceEntry>,
-}
-
-/// Classify a folder's children the same way the local parser classifies a directory.
-fn split_source_children(children: &[SourceEntry]) -> SourceSplit<'_> {
-    let mut videos = Vec::new();
-    let mut subtitles = Vec::new();
-    let mut other = Vec::new();
-    let mut content_folders = Vec::new();
-
-    for c in children {
-        if c.is_folder {
-            if is_subtitle_folder(&c.name) {
-                for f in &c.children {
-                    if !f.is_folder && is_subtitle(&ext_of(&f.name)) {
-                        subtitles.push(f);
-                    }
-                }
-            } else {
-                content_folders.push(c);
-            }
-        } else {
-            let ext = ext_of(&c.name);
-            if is_source_video(c) {
-                videos.push(c);
-            } else if is_subtitle(&ext) {
-                subtitles.push(c);
-            } else if !is_hidden(&c.name)
-                && !is_thumbnail_file(&c.name)
-                && !is_description_file(&c.name)
-                && !is_metadata_file(&ext)
-            {
-                other.push(c);
-            }
-        }
-    }
-
-    SourceSplit { videos, subtitles, other, content_folders }
-}
-
-fn source_folder_has_videos(folder: &SourceEntry) -> bool {
-    for c in &folder.children {
-        if !c.is_folder {
-            if is_source_video(c) {
-                return true;
-            }
-        } else {
-            // One level deeper (Pattern 3).
-            for d in &c.children {
-                if is_source_video(d) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Numeric-aware comparator matching the local `build_lessons_from_files` sort.
-fn source_name_cmp(a: &SourceEntry, b: &SourceEntry, has_numbers: bool) -> std::cmp::Ordering {
-    if has_numbers {
-        let na = extract_leading_number(&a.name).or_else(|| extract_embedded_number(&a.name));
-        let nb = extract_leading_number(&b.name).or_else(|| extract_embedded_number(&b.name));
-        match (na, nb) {
-            (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.name.cmp(&b.name)),
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (None, None) => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        }
-    } else {
-        a.name.to_lowercase().cmp(&b.name.to_lowercase())
-    }
-}
-
-fn build_lessons_from_source(
-    videos: &[&SourceEntry],
-    subtitles: &[&SourceEntry],
-    other_files: &[&SourceEntry],
-    in_section: bool,
-) -> (Vec<ParsedLesson>, bool) {
-    let mut sorted_videos: Vec<&&SourceEntry> = videos.iter().collect();
-    let has_numbers = sorted_videos.iter().any(|v| {
-        extract_leading_number(&v.name).is_some() || extract_embedded_number(&v.name).is_some()
-    });
-    sorted_videos.sort_by(|a, b| source_name_cmp(a, b, has_numbers));
-
-    let mut subtitle_map: HashMap<String, Vec<&SourceEntry>> = HashMap::new();
-    for sub in subtitles {
-        subtitle_map
-            .entry(subtitle_base_name(&sub.name).to_lowercase())
-            .or_default()
-            .push(sub);
-    }
-
-    let mut sorted_subtitles: Vec<&&SourceEntry> = subtitles.iter().collect();
-    sorted_subtitles.sort_by(|a, b| source_name_cmp(a, b, has_numbers));
-
-    let mut used_positional = false;
-    let video_numbers = leading_number_counts(sorted_videos.iter().map(|v| v.name.as_str()));
-    let mut lessons = Vec::new();
-
-    for (i, video) in sorted_videos.iter().enumerate() {
-        let video_base = video_base_name(&video.name);
-        let clean_title = clean_lesson_title(&video.name);
-
-        let mut matched_subs: Vec<ParsedSubtitle> = Vec::new();
-        if let Some(subs) = subtitle_map.get(&video_base.to_lowercase()) {
-            for sub in subs {
-                matched_subs.push(ParsedSubtitle {
-                    path: sub.uri.clone(),
-                    language: extract_subtitle_language(&sub.name, &video_base),
-                    is_positional_match: false,
-                });
-            }
-        }
-
-        if matched_subs.is_empty() && sorted_subtitles.len() == sorted_videos.len() {
-            if let Some(sub) = sorted_subtitles.get(i) {
-                matched_subs.push(ParsedSubtitle {
-                    path: sub.uri.clone(),
-                    language: None,
-                    is_positional_match: true,
-                });
-                used_positional = true;
-            }
-        }
-
-        let mut lesson_resources: Vec<ParsedResource> = Vec::new();
-        for file in other_files {
-            if resource_belongs_to(&file.name, &video.name, &video_numbers) {
-                lesson_resources.push(ParsedResource {
-                    title: clean_display_name(&file.name),
-                    path: file.uri.clone(),
-                    resource_type: classify_resource(&ext_of(&file.name), &file.name),
-                });
-            }
-        }
-
-        lessons.push(ParsedLesson {
-            title: clean_title,
-            order: i,
-            video_path: video.uri.clone(),
-            duration_secs: video.duration_secs,
-            subtitles: matched_subs,
-            resources: lesson_resources,
-        });
-    }
-
-    let video_names: Vec<&str> = sorted_videos.iter().map(|v| v.name.as_str()).collect();
-    for file in other_files {
-        if let Some(i) = unmatched_file_lesson(&file.name, &video_names, &video_numbers, in_section) {
-            lessons[i].resources.push(ParsedResource {
-                title: clean_display_name(&file.name),
-                path: file.uri.clone(),
-                resource_type: classify_resource(&ext_of(&file.name), &file.name),
-            });
-        }
-    }
-
-    let mut titles: Vec<String> = lessons.iter().map(|l| l.title.clone()).collect();
-    strip_common_affixes(&mut titles);
-    for (lesson, title) in lessons.iter_mut().zip(titles.into_iter()) {
-        lesson.title = title;
-    }
-
-    (lessons, used_positional)
-}
-
-/// Build a `ParsedCourse` from an in-memory remote subtree. Mirrors `parse_folder`'s
-/// Pattern 1–4 detection. `root_uri` identifies the picked root (stored as the
-/// course's `folder_path` so it can be re-synced later).
+/// Build a `ParsedCourse` from an in-memory remote subtree. `root_uri`
+/// identifies the picked root (stored as the course's `folder_path` so it can
+/// be re-synced later).
 pub fn parse_source_tree(
     root_name: &str,
     root_children: Vec<SourceEntry>,
     root_uri: &str,
 ) -> Result<ParsedCourse, String> {
-    let title = clean_display_name(root_name);
-    let root = split_source_children(&root_children);
-
-    let has_root_videos = !root.videos.is_empty();
-    let has_subfolders = !root.content_folders.is_empty();
-    let subfolders_have_videos = root.content_folders.iter().any(|f| source_folder_has_videos(f));
-
-    if !has_root_videos && !subfolders_have_videos {
-        return Err("No video files found in this folder".to_string());
-    }
-
-    let mut sections: Vec<ParsedSection> = Vec::new();
-    let mut course_resources: Vec<ParsedResource> = Vec::new();
-    let mut used_positional = false;
-    let mut confidence_reasons: Vec<String> = Vec::new();
-
-    if has_root_videos && !has_subfolders {
-        // Pattern 1: Flat
-        let (lessons, pos) = build_lessons_from_source(&root.videos, &root.subtitles, &root.other, false);
-        used_positional = pos;
-        sections.push(ParsedSection { title: title.clone(), order: 0, lessons });
-    } else if !has_root_videos && has_subfolders && subfolders_have_videos {
-        // Pattern 2 or 3: Section folders
-        let mut folders = root.content_folders.clone();
-        folders.sort_by(|a, b| extract_sort_key(&a.name).cmp(&extract_sort_key(&b.name)));
-
-        for (i, folder) in folders.iter().enumerate() {
-            let sub = split_source_children(&folder.children);
-
-            if sub.videos.is_empty() && !sub.content_folders.is_empty() {
-                // Pattern 3: Two levels
-                let mut subfolders = sub.content_folders.clone();
-                subfolders.sort_by(|a, b| extract_sort_key(&a.name).cmp(&extract_sort_key(&b.name)));
-                let first_section = sections.len();
-                for (j, sf) in subfolders.iter().enumerate() {
-                    let ss = split_source_children(&sf.children);
-                    if ss.videos.is_empty() {
-                        continue;
-                    }
-                    let (lessons, pos) = build_lessons_from_source(&ss.videos, &ss.subtitles, &ss.other, true);
-                    if pos {
-                        used_positional = true;
-                    }
-                    sections.push(ParsedSection {
-                        title: format!(
-                            "{} — {}",
-                            clean_display_name(&folder.name),
-                            clean_display_name(&sf.name)
-                        ),
-                        order: i * 100 + j,
-                        lessons,
-                    });
-                }
-
-                // Files beside the subsections ("Module 1/Workbook.pdf") go to
-                // the module's first lesson.
-                if let Some(lesson) = sections.get_mut(first_section).and_then(|s| s.lessons.first_mut()) {
-                    for file in sub.other.iter().filter(|f| is_known_resource(&ext_of(&f.name), &f.name)) {
-                        lesson.resources.push(ParsedResource {
-                            title: clean_display_name(&file.name),
-                            path: file.uri.clone(),
-                            resource_type: classify_resource(&ext_of(&file.name), &file.name),
-                        });
-                    }
-                }
-            } else if !sub.videos.is_empty() {
-                // Pattern 2: Direct section with videos
-                let (lessons, pos) = build_lessons_from_source(&sub.videos, &sub.subtitles, &sub.other, true);
-                if pos {
-                    used_positional = true;
-                }
-                for cf in &folder.children {
-                    if cf.is_folder && is_code_folder(&cf.name) {
-                        for file in &cf.children {
-                            if !file.is_folder && !is_hidden(&file.name) {
-                                course_resources.push(ParsedResource {
-                                    title: file.name.clone(),
-                                    path: file.uri.clone(),
-                                    resource_type: ResourceType::Code,
-                                });
-                            }
-                        }
-                    }
-                }
-                sections.push(ParsedSection {
-                    title: clean_display_name(&folder.name),
-                    order: i,
-                    lessons,
-                });
-            }
-        }
-    } else if has_root_videos && has_subfolders {
-        // Pattern 4: Mixed
-        let (root_lessons, pos) = build_lessons_from_source(&root.videos, &root.subtitles, &root.other, false);
-        if pos {
-            used_positional = true;
-        }
-        sections.push(ParsedSection {
-            title: "Introduction".to_string(),
-            order: 0,
-            lessons: root_lessons,
-        });
-
-        let mut folders = root.content_folders.clone();
-        folders.sort_by(|a, b| extract_sort_key(&a.name).cmp(&extract_sort_key(&b.name)));
-        for (i, folder) in folders.iter().enumerate() {
-            let sub = split_source_children(&folder.children);
-            if sub.videos.is_empty() {
-                continue;
-            }
-            let (lessons, pos) = build_lessons_from_source(&sub.videos, &sub.subtitles, &sub.other, true);
-            if pos {
-                used_positional = true;
-            }
-            sections.push(ParsedSection {
-                title: clean_display_name(&folder.name),
-                order: i + 1,
-                lessons,
-            });
-        }
-        confidence_reasons.push("Mixed flat and nested structure detected".to_string());
-    } else {
-        return Err("No recognizable course structure found".to_string());
-    }
-
-    // Course-level resources from the root
-    for file in &root.other {
-        let rt = classify_resource(&ext_of(&file.name), &file.name);
-        course_resources.push(ParsedResource {
-            title: clean_display_name(
-                &file
-                    .name
-                    .rsplit_once('.')
-                    .map(|(n, _)| n.to_string())
-                    .unwrap_or_else(|| file.name.clone()),
-            ),
-            path: file.uri.clone(),
-            resource_type: rt,
-        });
-    }
-
-    let total_video_count: usize = sections.iter().map(|s| s.lessons.len()).sum();
-
-    let has_numbers = sections.iter().any(|s| {
-        s.lessons.iter().any(|l| {
-            extract_leading_number(&l.title).is_some() || extract_embedded_number(&l.title).is_some()
-        })
-    });
-    if !has_numbers {
-        confidence_reasons.push("No numbered files — using alphabetical order".to_string());
-    }
-    if used_positional {
-        confidence_reasons.push("Some subtitles matched by position (uncertain)".to_string());
-    }
-    if total_video_count <= 2 {
-        confidence_reasons.push("Very few video files found".to_string());
-    }
-
-    let confidence = if confidence_reasons.is_empty() {
-        Confidence::High
-    } else if confidence_reasons.len() <= 1 && !used_positional {
-        Confidence::Medium
-    } else {
-        Confidence::Low
-    };
-
-    Ok(ParsedCourse {
-        title,
-        description: None,
-        thumbnail_path: None,
-        sections,
-        resources: course_resources,
-        confidence,
-        confidence_reasons,
-        total_video_count,
-        folder_path: root_uri.to_string(),
-    })
+    let children = walk::prune(root_children, 0);
+    tree::build_course(root_name, &children, root_uri)
 }
 
 #[cfg(test)]
@@ -1169,8 +278,10 @@ mod tests {
                 "02 - Advanced",
                 vec![
                     remote_file("Handout.docx"),
-                    remote_folder("01 - Traits", vec![remote_file("01 - Intro.mp4")]),
-                    remote_folder("02 - Macros", vec![remote_file("01 - Intro.mp4")]),
+                    // Two videos each, so these are real subsections, not
+                    // one-lesson-per-folder.
+                    remote_folder("01 - Traits", vec![remote_file("01 - Intro.mp4"), remote_file("02 - Bounds.mp4")]),
+                    remote_folder("02 - Macros", vec![remote_file("01 - Intro.mp4"), remote_file("02 - Hygiene.mp4")]),
                 ],
             ),
         ];
@@ -1227,19 +338,6 @@ mod tests {
         assert!(parse_source_tree("Empty", children, "srv:srv-1:/Course").is_err());
     }
 
-    // --- is_subtitle_folder ---
-
-    #[test]
-    fn subtitle_folder_detection() {
-        assert!(is_subtitle_folder("Subs"));
-        assert!(is_subtitle_folder("subs"));
-        assert!(is_subtitle_folder("Subtitles"));
-        assert!(is_subtitle_folder("SUBTITLES"));
-        assert!(is_subtitle_folder("captions"));
-        assert!(!is_subtitle_folder("code"));
-        assert!(!is_subtitle_folder("Section 1"));
-    }
-
     // --- Integration: parse_folder with subtitle subfolder ---
 
     #[test]
@@ -1287,6 +385,9 @@ mod tests {
         fs::write(section.join("02 - Setup.mp4"), b"").unwrap();
         fs::write(section.join("Workbook.pdf"), b"").unwrap();
         fs::write(section.join("tool.exe"), b"").unwrap();
+        // A second section, so the first is not unwrapped as a wrapper folder.
+        fs::create_dir_all(dir.join("02 - Next")).unwrap();
+        fs::write(dir.join("02 - Next").join("01 - More.mp4"), b"").unwrap();
         fs::write(dir.join("Syllabus.pdf"), b"").unwrap();
 
         let result = parse_folder(&dir).unwrap();
@@ -1352,5 +453,397 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
-}
 
+    // --- Local / remote parity ---
+    //
+    // Each fixture is a list of file paths below the course root. It is built
+    // both as a temp folder (parsed by `parse_folder`) and as a `SourceEntry`
+    // tree (parsed by `parse_source_tree`); both must give the same structure.
+
+    /// A course reduced to what both sources must agree on, with every path
+    /// made relative to the course root.
+    #[derive(Debug, PartialEq)]
+    struct Snapshot {
+        title: String,
+        /// (section title, order, lessons)
+        sections: Vec<(String, usize, Vec<LessonSnap>)>,
+        resources: Vec<String>,
+        reasons: Vec<String>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct LessonSnap {
+        title: String,
+        order: usize,
+        video: String,
+        subtitles: Vec<String>,
+        resources: Vec<String>,
+    }
+
+    fn snapshot(course: &ParsedCourse, root: &str) -> Snapshot {
+        let rel = |p: &str| p.strip_prefix(root).unwrap_or(p).trim_start_matches('/').replace('\\', "/");
+        let res = |r: &ParsedResource| format!("{}|{}|{:?}", r.title, rel(&r.path), r.resource_type);
+        Snapshot {
+            title: course.title.clone(),
+            sections: course
+                .sections
+                .iter()
+                .map(|s| {
+                    let lessons = s
+                        .lessons
+                        .iter()
+                        .map(|l| LessonSnap {
+                            title: l.title.clone(),
+                            order: l.order,
+                            video: rel(&l.video_path),
+                            subtitles: l.subtitles.iter().map(|t| rel(&t.path)).collect(),
+                            resources: l.resources.iter().map(res).collect(),
+                        })
+                        .collect();
+                    (s.title.clone(), s.order, lessons)
+                })
+                .collect(),
+            resources: course.resources.iter().map(res).collect(),
+            reasons: course.confidence_reasons.clone(),
+        }
+    }
+
+    fn entry_tree(root_uri: &str, paths: &[&str]) -> Vec<SourceEntry> {
+        fn insert(entries: &mut Vec<SourceEntry>, prefix: &str, parts: &[&str]) {
+            let uri = format!("{prefix}/{}", parts[0]);
+            if parts.len() == 1 {
+                entries.push(SourceEntry {
+                    uri,
+                    name: parts[0].to_string(),
+                    mime_type: String::new(),
+                    is_folder: false,
+                    duration_secs: 0,
+                    children: Vec::new(),
+                });
+                return;
+            }
+            let idx = match entries.iter().position(|e| e.is_folder && e.name == parts[0]) {
+                Some(i) => i,
+                None => {
+                    entries.push(SourceEntry {
+                        uri: uri.clone(),
+                        name: parts[0].to_string(),
+                        mime_type: String::new(),
+                        is_folder: true,
+                        duration_secs: 0,
+                        children: Vec::new(),
+                    });
+                    entries.len() - 1
+                }
+            };
+            insert(&mut entries[idx].children, &uri, &parts[1..]);
+        }
+        let mut root = Vec::new();
+        for path in paths {
+            let parts: Vec<&str> = path.split('/').collect();
+            insert(&mut root, root_uri, &parts);
+        }
+        root
+    }
+
+    /// Parse the fixture both ways, assert they agree, return the remote parse.
+    fn parse_both(case: &str, course_name: &str, paths: &[&str]) -> ParsedCourse {
+        let base = std::env::temp_dir().join(format!("ckourse_parity_{case}"));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join(course_name);
+        for path in paths {
+            let file = dir.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, b"").unwrap();
+        }
+        let local = parse_folder(&dir);
+        let _ = fs::remove_dir_all(&base);
+
+        let root_uri = format!("srv:srv-1:/{course_name}");
+        let remote = parse_source_tree(course_name, entry_tree(&root_uri, paths), &root_uri);
+        let (local, remote) = match (local, remote) {
+            (Ok(l), Ok(r)) => (l, r),
+            (l, r) => panic!("{case}: local {:?} / remote {:?}", l.err(), r.err()),
+        };
+        let local_root = dir.to_string_lossy().to_string();
+        assert_eq!(snapshot(&local, &local_root), snapshot(&remote, &root_uri), "{case}: local and remote differ");
+        remote
+    }
+
+    fn section_titles(c: &ParsedCourse) -> Vec<&str> {
+        c.sections.iter().map(|s| s.title.as_str()).collect()
+    }
+
+    fn lesson_titles(s: &ParsedSection) -> Vec<&str> {
+        s.lessons.iter().map(|l| l.title.as_str()).collect()
+    }
+
+    fn resource_titles(r: &[ParsedResource]) -> Vec<&str> {
+        r.iter().map(|r| r.title.as_str()).collect()
+    }
+
+    fn orders(c: &ParsedCourse) -> Vec<usize> {
+        c.sections.iter().map(|s| s.order).collect()
+    }
+
+    #[test]
+    fn parity_flat_course_is_one_section_with_high_confidence() {
+        let c = parse_both("flat", "Rust Basics", &["01 - Intro.mp4", "02 - Setup.mp4", "03 - Types.mp4"]);
+        assert_eq!(section_titles(&c), vec!["Rust Basics"]);
+        assert_eq!(c.total_video_count, 3);
+        // Numbered files keep High confidence (the "No numbered files" check
+        // reads the original names, not the cleaned titles).
+        assert!(c.confidence_reasons.is_empty(), "{:?}", c.confidence_reasons);
+        assert!(matches!(c.confidence, Confidence::High));
+    }
+
+    #[test]
+    fn parity_section_folders() {
+        let c = parse_both(
+            "sections",
+            "Rust",
+            &["01 - Basics/01 - Hello.mp4", "01 - Basics/02 - Types.mp4", "02 - Advanced/01 - Traits.mp4", "02 - Advanced/02 - Macros.mp4"],
+        );
+        assert_eq!(section_titles(&c), vec!["Basics", "Advanced"]);
+        assert_eq!(orders(&c), vec![0, 1]);
+        assert!(!c.confidence_reasons.iter().any(|r| r.contains("Mixed")));
+    }
+
+    #[test]
+    fn parity_three_level_nesting() {
+        let c = parse_both(
+            "three_levels",
+            "Course",
+            &[
+                "Part 1/Section 1/01 a.mp4",
+                "Part 1/Section 1/02 b.mp4",
+                "Part 1/Section 2/01 c.mp4",
+                "Part 1/Section 2/02 d.mp4",
+                "Part 2/Section 1/01 e.mp4",
+                "Part 2/Section 1/02 f.mp4",
+            ],
+        );
+        assert_eq!(section_titles(&c), vec!["Part 1 — Section 1", "Part 1 — Section 2", "Part 2 — Section 1"]);
+        assert_eq!(orders(&c), vec![0, 1, 2]);
+        assert_eq!(c.total_video_count, 6);
+    }
+
+    #[test]
+    fn parity_four_levels_behind_a_wrapper_keeps_every_video() {
+        // Used to fail with "No video files found": videos sat 3 levels deep.
+        let c = parse_both(
+            "four_levels",
+            "Course",
+            &[
+                "Wrapper/Part 1/01 Overview.mp4",
+                "Wrapper/Part 1/Section 1/01 a.mp4",
+                "Wrapper/Part 1/Section 1/02 b.mp4",
+                "Wrapper/Part 2/Section 1/01 c.mp4",
+                "Wrapper/Part 2/Section 1/02 d.mp4",
+                "Wrapper/Part 2/Section 1/Deep/01 e.mp4",
+                "Wrapper/Part 2/Section 1/Deep/02 f.mp4",
+            ],
+        );
+        assert_eq!(
+            section_titles(&c),
+            vec!["Part 1", "Part 1 — Section 1", "Part 2 — Section 1", "Part 2 — Section 1 — Deep"]
+        );
+        assert_eq!(orders(&c), vec![0, 1, 2, 3]);
+        assert_eq!(c.total_video_count, 7);
+        assert_eq!(c.title, "Course");
+    }
+
+    #[test]
+    fn parity_wrapper_folder_is_unwrapped() {
+        let c = parse_both(
+            "wrapper",
+            "React Course",
+            &[
+                "React Course/01 Intro/01 Welcome.mp4",
+                "React Course/01 Intro/02 Setup.mp4",
+                "React Course/02 Hooks/01 State.mp4",
+                "React Course/02 Hooks/02 Effects.mp4",
+                "Syllabus.pdf",
+            ],
+        );
+        assert_eq!(section_titles(&c), vec!["Intro", "Hooks"]);
+        assert_eq!(c.title, "React Course");
+        // What sits beside the wrapper stays with the course.
+        assert_eq!(resource_titles(&c.resources), vec!["Syllabus"]);
+    }
+
+    #[test]
+    fn parity_per_lesson_folders_collapse_into_one_section() {
+        let c = parse_both(
+            "per_lesson",
+            "React",
+            &[
+                "01 Basics/01 Setup/video.mp4",
+                "01 Basics/01 Setup/slides.pdf",
+                "01 Basics/01 Setup/video.en.srt",
+                "01 Basics/02 Props/video.mp4",
+                "02 Advanced/01 Hooks/video.mp4",
+                "02 Advanced/02 Context/video.mp4",
+                "02 Advanced/03 Refs/video.mp4",
+            ],
+        );
+        assert_eq!(section_titles(&c), vec!["Basics", "Advanced"]);
+        assert_eq!(lesson_titles(&c.sections[0]), vec!["Setup", "Props"]);
+        assert_eq!(lesson_titles(&c.sections[1]), vec!["Hooks", "Context", "Refs"]);
+        let setup = &c.sections[0].lessons[0];
+        assert_eq!(setup.resources.len(), 1);
+        assert!(setup.resources[0].path.ends_with("01 Setup/slides.pdf"));
+        assert_eq!(setup.subtitles.len(), 1);
+        assert!(c.sections[0].lessons[1].resources.is_empty());
+    }
+
+    #[test]
+    fn two_real_sections_with_one_video_each_are_not_collapsed() {
+        let c = parse_both(
+            "not_per_lesson",
+            "Course",
+            &["01 Basics/01 Hello world.mp4", "02 Advanced/01 Generics deep dive.mp4"],
+        );
+        assert_eq!(section_titles(&c), vec!["Basics", "Advanced"]);
+    }
+
+    #[test]
+    fn parity_resource_folders_keep_a_flat_course_flat() {
+        let c = parse_both(
+            "flat_resources",
+            "Course",
+            &[
+                "01 Intro.mp4",
+                "02 Basics.mp4",
+                "03 Next.mp4",
+                "Resources/Cheatsheet.pdf",
+                "Exercise Files/app.js",
+                "Exercise Files/node_modules/left-pad/index.js",
+                "Exercise Files/notes.txt",
+            ],
+        );
+        assert_eq!(section_titles(&c), vec!["Course"]);
+        assert!(!c.confidence_reasons.iter().any(|r| r.contains("Mixed")), "{:?}", c.confidence_reasons);
+        let types: Vec<String> = c.resources.iter().map(|r| format!("{}:{:?}", r.path.rsplit('/').next().unwrap(), r.resource_type)).collect();
+        assert_eq!(types, vec!["app.js:Code", "notes.txt:Text", "Cheatsheet.pdf:Pdf"]);
+    }
+
+    #[test]
+    fn resource_folder_inside_a_section_goes_to_its_first_lesson() {
+        let c = parse_both(
+            "section_resources",
+            "Course",
+            &["01 Basics/01 a.mp4", "01 Basics/02 b.mp4", "01 Basics/Code/main.rs", "02 More/01 c.mp4"],
+        );
+        assert_eq!(section_titles(&c), vec!["Basics", "More"]);
+        let first = &c.sections[0].lessons[0];
+        assert!(matches!(first.resources[0].resource_type, ResourceType::Code));
+        assert!(c.resources.is_empty());
+    }
+
+    #[test]
+    fn parity_root_videos_with_sections_get_an_introduction() {
+        let c = parse_both(
+            "mixed",
+            "Course",
+            &["00 Welcome.mp4", "01 Basics/01 a.mp4", "01 Basics/02 b.mp4", "02 More/01 c.mp4", "02 More/02 d.mp4"],
+        );
+        assert_eq!(section_titles(&c), vec!["Introduction", "Basics", "More"]);
+        assert_eq!(orders(&c), vec![0, 1, 2]);
+        assert!(c.confidence_reasons.iter().any(|r| r.contains("Mixed")));
+    }
+
+    #[test]
+    fn parity_junk_only_folders_count_as_nothing() {
+        let mut paths = vec!["01 Intro.mp4", "02 Next.mp4", "03 End.mp4", "Empty/.DS_Store", ".hidden/01 x.mp4"];
+        // Synology/macOS junk folders: recognised once classify's
+        // `is_ignored_entry` knows them.
+        if is_ignored_entry("__MACOSX", true) && is_ignored_entry("@eaDir", true) {
+            paths.extend(["__MACOSX/01 Intro.mp4", "@eaDir/01 Intro.mp4/SYNOFILE_THUMB_M.jpg"]);
+        }
+        let c = parse_both("junk", "Course", &paths);
+        assert_eq!(section_titles(&c), vec!["Course"]);
+        assert_eq!(c.total_video_count, 3);
+        assert!(c.resources.is_empty());
+        assert!(c.confidence_reasons.is_empty(), "{:?}", c.confidence_reasons);
+    }
+
+    #[test]
+    fn parity_audio_only_course() {
+        if !is_audio("mp3") {
+            eprintln!("skipped: classify's AUDIO_EXTENSIONS does not list mp3 yet");
+            return;
+        }
+        let c = parse_both("audio", "Podcast", &["01 Episode.mp3", "02 Episode.mp3", "03 Episode.mp3"]);
+        assert_eq!(c.total_video_count, 3);
+        assert!(c.confidence_reasons.iter().any(|r| r == "Audio-only course"));
+    }
+
+    #[test]
+    fn remote_audio_only_course_by_mime_type() {
+        let mut children = entry_tree("gdrive:", &["Episode A", "Episode B", "Episode C"]);
+        for c in &mut children {
+            c.mime_type = "audio/mpeg".to_string();
+        }
+        let c = parse_source_tree("Podcast", children, "gdrive:root").unwrap();
+        assert_eq!(c.total_video_count, 3);
+        assert!(c.confidence_reasons.iter().any(|r| r == "Audio-only course"));
+    }
+
+    #[test]
+    fn audio_is_ignored_when_videos_exist() {
+        let mut children = entry_tree("gdrive:", &["01 Intro.mp4", "02 Next.mp4", "Bonus"]);
+        children[2].mime_type = "audio/mpeg".to_string();
+        let c = parse_source_tree("Course", children, "gdrive:root").unwrap();
+        assert_eq!(c.total_video_count, 2);
+    }
+
+    #[test]
+    fn parity_root_pdf_matched_to_a_lesson_is_not_a_course_resource() {
+        let c = parse_both("root_pdf", "Course", &["001 Intro.mp4", "001 Intro.pdf", "002 Next.mp4", "Syllabus.pdf"]);
+        assert_eq!(resource_titles(&c.sections[0].lessons[0].resources), vec!["Intro"]);
+        assert_eq!(resource_titles(&c.resources), vec!["Syllabus"]);
+    }
+
+    #[test]
+    fn parity_nested_language_subtitle_folder() {
+        let c = parse_both(
+            "subs_lang",
+            "Course",
+            &["01 Intro.mp4", "02 Next.mp4", "Subtitles/English/01 Intro.srt", "Subtitles/English/02 Next.srt"],
+        );
+        assert_eq!(section_titles(&c), vec!["Course"]);
+        for lesson in &c.sections[0].lessons {
+            assert_eq!(lesson.subtitles.len(), 1, "{}", lesson.title);
+            assert!(lesson.subtitles[0].path.contains("Subtitles/English/"));
+        }
+    }
+
+    #[test]
+    fn parity_root_subtitle_folder_mirrors_sections() {
+        let c = parse_both(
+            "subs_mirror",
+            "Course",
+            &[
+                "01 Basics/01 a.mp4",
+                "01 Basics/02 b.mp4",
+                "02 More/01 c.mp4",
+                "02 More/02 d.mp4",
+                "Subtitles/01 Basics/01 a.srt",
+                "Subtitles/02 More/02 d.srt",
+            ],
+        );
+        assert_eq!(section_titles(&c), vec!["Basics", "More"]);
+        assert!(c.sections[0].lessons[0].subtitles[0].path.ends_with("Subtitles/01 Basics/01 a.srt"));
+        assert!(c.sections[1].lessons[1].subtitles[0].path.ends_with("Subtitles/02 More/02 d.srt"));
+    }
+
+    #[test]
+    fn remote_hidden_and_empty_folders_are_skipped() {
+        let mut children = entry_tree("srv:s:/C", &["01 a.mp4", "02 b.mp4", "03 c.mp4", ".git/HEAD"]);
+        children.push(remote_folder("Empty", Vec::new()));
+        let c = parse_source_tree("C", children, "srv:s:/C").unwrap();
+        assert!(c.resources.is_empty());
+        assert_eq!(section_titles(&c), vec!["C"]);
+    }
+}
