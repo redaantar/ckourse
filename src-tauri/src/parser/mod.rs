@@ -919,7 +919,10 @@ mod tests {
         let c = parse_folder(&base).unwrap();
         let _ = fs::remove_dir_all(&base);
         assert_eq!(c.total_video_count, 1);
-        assert!(matches!(c.resources[0].resource_type, ResourceType::Code));
+        // A numbered resource with no video of its own goes to the closest
+        // preceding lesson.
+        let lesson = &c.sections[0].lessons[0];
+        assert!(lesson.resources.iter().any(|r| matches!(r.resource_type, ResourceType::Code)));
     }
 
     #[test]
@@ -989,3 +992,4 @@ mod tests {
         assert_ne!(titles[0], titles[1]);
     }
 }
+
