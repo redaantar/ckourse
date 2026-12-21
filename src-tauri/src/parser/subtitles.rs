@@ -758,24 +758,6 @@ pub(crate) fn language_from_folder_hint(hint: &str) -> Option<String> {
 
 // --- Legacy helpers kept for callers not yet on CONTRACT API ---
 
-pub(crate) fn subtitle_base_name(filename: &str) -> String {
-    let parsed = parse_subtitle_name(filename);
-    if parsed.base.is_empty() {
-        strip_subtitle_ext(filename).to_string()
-    } else {
-        parsed.base
-    }
-}
-
-pub(crate) fn extract_subtitle_language(subtitle_name: &str, video_base: &str) -> Option<String> {
-    let raw_stem = strip_subtitle_ext(subtitle_name);
-    // Exact stem match (case- and NFC-insensitive): no language in filename.
-    if normalize_key(raw_stem) == normalize_key(video_base) {
-        return None;
-    }
-    parse_subtitle_name(subtitle_name).language
-}
-
 /// Normalize a language code, BCP-47 tag, or native/English language name to a
 /// clean display label (e.g. `"en-US"` -> `"English (US)"`, `"pt-BR"` ->
 /// `"Portuguese (Brazil)"`, `"zh-Hans"` -> `"Chinese (Simplified)"`,

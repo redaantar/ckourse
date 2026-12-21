@@ -15,33 +15,6 @@ pub(crate) const ACRONYMS: &[&str] = &[
     "HTML5", "CSS3", "UTF", "2FA", "MFA", "OTP", "SSO",
 ];
 
-#[derive(Clone, Debug)]
-pub(crate) enum SortKey {
-    Numeric(u32),
-    Alphabetic(String),
-}
-impl PartialEq for SortKey {
-    fn eq(&self, o: &Self) -> bool {
-        self.cmp(o) == Ordering::Equal
-    }
-}
-impl Eq for SortKey {}
-impl PartialOrd for SortKey {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
-}
-impl Ord for SortKey {
-    fn cmp(&self, o: &Self) -> Ordering {
-        match (self, o) {
-            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
-            (Self::Numeric(_), Self::Alphabetic(_)) => Ordering::Less,
-            (Self::Alphabetic(_), Self::Numeric(_)) => Ordering::Greater,
-            (Self::Alphabetic(a), Self::Alphabetic(b)) => natural_cmp(a, b),
-        }
-    }
-}
-
 fn digit(c: char) -> Option<u32> {
     let n = c as u32;
     for start in [
@@ -318,14 +291,6 @@ fn iso_date(name: &str) -> Option<(u32, u32, u32)> {
     }
     None
 }
-pub(crate) fn extract_sort_key(name: &str) -> SortKey {
-    let k = sequence_key(name);
-    if let Some(n) = k.first() {
-        SortKey::Numeric(*n)
-    } else {
-        SortKey::Alphabetic(normalized(name))
-    }
-}
 pub(crate) fn extract_leading_number(name: &str) -> Option<u32> {
     let s = strip_ext(name);
     let s = s.trim();
@@ -516,17 +481,9 @@ fn strip_domain_platform(s: &str) -> String {
         "ZTM",
     ] {
         if normalized(&x).starts_with(&normalized(p)) {
-            let rest = &x[p.len().min(x.len())..];
-            if rest.starts_with(" - ") {
-                x = rest[3..].to_string();
-                break;
-            }
-            if rest.starts_with(" – ") {
-                x = rest[5..].to_string();
-                break;
-            }
-            if rest.starts_with(": ") {
-                x = rest[2..].to_string();
+            let rest = x.get(p.len()..).unwrap_or("");
+            if let Some(r) = [" - ", " – ", ": "].iter().find_map(|sep| rest.strip_prefix(sep)) {
+                x = r.to_string();
                 break;
             }
         }
@@ -560,6 +517,7 @@ fn clean_base(name: &str, course: bool) -> String {
 pub(crate) fn clean_display_name(name: &str) -> String {
     normalize_title(&clean_base(name, false))
 }
+#[cfg(test)]
 pub(crate) fn clean_lesson_title(filename: &str) -> String {
     clean_display_name(strip_any_final_extension(filename))
 }
@@ -569,7 +527,7 @@ pub(crate) fn strip_leading_number(name: &str) -> String {
     if c.is_empty() {
         return s.to_string();
     }
-    let mut i = 0;
+    let mut i: usize;
     if matches!(c[0], '[' | '(') {
         let close = if c[0] == '[' { ']' } else { ')' };
         if let Some(e) = c.iter().position(|x| *x == close) {
@@ -935,10 +893,6 @@ fn normalize_title(text: &str) -> String {
 fn roman_num(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| "ivxlcdm".contains(c))
 }
-pub(crate) fn apply_title_case(text: &str) -> String {
-    normalize_title(text)
-}
-
 // =====================================================================
 // CONTRACT API — keep these signatures stable.
 // =====================================================================

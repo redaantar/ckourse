@@ -349,12 +349,6 @@ pub(crate) fn classify_resource(ext: &str, name: &str) -> ResourceType {
     }
 }
 
-/// Returns `true` when `ext` is an unrecognized resource type (used by legacy
-/// confidence calculation in `mod.rs`).
-pub(crate) fn classify_resource_known(ext: &str, name: &str) -> bool {
-    !is_known_resource(ext, name)
-}
-
 /// How many videos in a folder start with each lesson number.
 pub(crate) fn leading_number_counts<'a>(
     names: impl Iterator<Item = &'a str>,

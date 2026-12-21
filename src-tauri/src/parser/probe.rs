@@ -102,13 +102,6 @@ pub(crate) fn probe_embedded_subtitles(path: &Path, ffprobe_bin: &str) -> Vec<Pa
     result
 }
 
-pub(crate) fn probe_video_duration(path: &Path) -> u64 {
-    let ffprobe_bin = find_bundled_bin("ffprobe")
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "ffprobe".to_string());
-    probe_video_duration_with_bin(path, &ffprobe_bin)
-}
-
 fn probe_video_duration_with_bin(path: &Path, ffprobe_bin: &str) -> u64 {
     if !path.is_file() {
         return 0;
