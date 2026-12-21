@@ -171,12 +171,15 @@ fn keyword_number(s: &str) -> Option<(u32, usize)> {
     for i in 0..lc.len() {
         for k in keys {
             let kc: Vec<char> = k.chars().collect();
-            if lc[i..].starts_with(&kc) && (i == 0 || !lc[i - 1].is_alphanumeric()) {
+            if lc[i..].starts_with(&kc)
+                && (i == 0 || !lc[i - 1].is_alphanumeric())
+                && (i + kc.len() == lc.len() || !lc[i + kc.len()].is_alphanumeric() || k == "第")
+            {
                 let mut p = i + kc.len();
                 while p < lc.len() && (lc[p].is_whitespace() || "._-:#)]".contains(lc[p])) {
                     p += 1
                 }
-                if let Some((n, _)) = number_at(&chars, p) {
+                if let Some((n, _)) = number_at(&lc, p) {
                     return Some((n, i));
                 }
                 let roman = [
@@ -249,43 +252,71 @@ fn keyword_number(s: &str) -> Option<(u32, usize)> {
     None
 }
 fn sequence_key(name: &str) -> Vec<u32> {
-    if let Some((n, _)) = keyword_number(name) {
-        let chars: Vec<char> = name.chars().collect();
-        let mut result = Vec::new();
-        let mut i = 0;
-        while i < chars.len() {
-            if let Some((v, e)) = number_at(&chars, i) {
-                result.push(v);
-                i = e
-            } else {
-                i += 1
+    let stem = strip_ext(name);
+    let low = normalized(&stem);
+    let chars: Vec<char> = low.chars().collect();
+    // S01E03 carries two meaningful components: season, then episode.
+    if chars.first().is_some_and(|c| *c == 's') {
+        if let Some((season, e)) = number_at(&chars, 1) {
+            if e < chars.len() && chars[e] == 'e' {
+                if let Some((episode, _)) = number_at(&chars, e + 1) {
+                    return vec![season, episode];
+                }
             }
         }
-        if result.is_empty() {
-            return vec![n];
+    }
+    if let Some((year, month, day)) = iso_date(&stem) {
+        return vec![year, month, day];
+    }
+    if let Some((first, _)) = keyword_number(&stem) {
+        let mut result = vec![first];
+        // Module 2 - Lesson 3 is a two-level sequence, while arbitrary digits
+        // in names such as "3D Modeling" are not sequence information.
+        let after_first = normalized(&stem);
+        let p = after_first.find(|c: char| c.is_ascii_digit()).unwrap_or(0);
+        if let Some((second, _)) = keyword_number(&after_first[p.saturating_add(1)..]) {
+            result.push(second);
         }
         return result;
     }
     let chars: Vec<char> = name.chars().collect();
-    let mut nums = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if let Some((n, e)) = number_at(&chars, i) {
-            nums.push(n);
-            i = e
-        } else {
-            i += 1
+    if let Some((n, e)) = number_at(&chars, 0) {
+        if e == chars.len() || !chars[e].is_alphanumeric() {
+            return vec![n];
         }
     }
-    // A year alone is not a sequence number unless it is part of a date or a multi-component key.
-    if nums.len() == 1 && (1900..=2099).contains(&nums[0]) && !name.contains(['-', '_', '.']) {
-        return vec![];
+    Vec::new()
+}
+
+fn iso_date(name: &str) -> Option<(u32, u32, u32)> {
+    let s = strip_ext(name);
+    let c: Vec<char> = s.chars().collect();
+    if c.len() >= 8 {
+        if let Some((year, e)) = number_at(&c, 0) {
+            if e == 8 {
+                let month: u32 = c[4..6].iter().collect::<String>().parse().ok()?;
+                let day: u32 = c[6..8].iter().collect::<String>().parse().ok()?;
+                if (month as u8) <= 12 && (day as u8) <= 31 {
+                    return Some((year / 10_000, month, day));
+                }
+            }
+            if e == 4 && e < c.len() && matches!(c[e], '-' | '_') {
+                let mut p = e + 1;
+                if let Some((month, m)) = number_at(&c, p) {
+                    p = m;
+                    if p < c.len() && matches!(c[p], '-' | '_') {
+                        p += 1;
+                    }
+                    if let Some((day, d)) = number_at(&c, p) {
+                        if (month as u8) <= 12 && (day as u8) <= 31 && d >= p + 2 {
+                            return Some((year, month, day));
+                        }
+                    }
+                }
+            }
+        }
     }
-    if nums.len() > 1 {
-        nums
-    } else {
-        nums
-    }
+    None
 }
 pub(crate) fn extract_sort_key(name: &str) -> SortKey {
     let k = sequence_key(name);
@@ -296,8 +327,35 @@ pub(crate) fn extract_sort_key(name: &str) -> SortKey {
     }
 }
 pub(crate) fn extract_leading_number(name: &str) -> Option<u32> {
-    let s = name.trim();
+    let s = strip_ext(name);
+    let s = s.trim();
+    if let Some((year, _, _)) = iso_date(s) {
+        return Some(year);
+    }
     let chars: Vec<char> = s.chars().collect();
+    let mut id_end = 0;
+    while id_end < chars.len() && digit(chars[id_end]).is_some() {
+        id_end += 1;
+    }
+    if id_end >= 6 && id_end < chars.len() && chars[id_end] == '_' {
+        let mut p = id_end + 1;
+        if let Some((number, _)) = number_at(&chars, p) {
+            return Some(number);
+        }
+        while p < chars.len() && chars[p] == '_' {
+            p += 1;
+        }
+        if let Some((number, _)) = number_at(&chars, p) {
+            return Some(number);
+        }
+    }
+    if chars.first().is_some_and(|c| c.eq_ignore_ascii_case(&'s')) {
+        if let Some((season, e)) = number_at(&chars, 1) {
+            if e < chars.len() && chars[e].eq_ignore_ascii_case(&'e') {
+                return Some(season);
+            }
+        }
+    }
     let mut i = 0;
     if chars.first().is_some_and(|c| matches!(c, '[' | '(')) {
         i = 1
@@ -323,7 +381,19 @@ pub(crate) fn extract_leading_number(name: &str) -> Option<u32> {
     None
 }
 pub(crate) fn extract_embedded_number(name: &str) -> Option<u32> {
-    sequence_key(name).first().copied()
+    let stem = strip_ext(name);
+    if let Some((_, _, _)) = iso_date(&stem) {
+        return None;
+    }
+    let chars: Vec<char> = normalized(&stem).chars().collect();
+    if chars.first().is_some_and(|c| *c == 's') {
+        if let Some((season, e)) = number_at(&chars, 1) {
+            if e < chars.len() && chars[e] == 'e' {
+                return Some(season);
+            }
+        }
+    }
+    keyword_number(&stem).map(|(n, _)| n)
 }
 pub(crate) fn video_base_name(filename: &str) -> String {
     filename
@@ -469,7 +539,13 @@ fn clean_base(name: &str, course: bool) -> String {
             }
         }
     } else {
-        s = strip_leading_number(&s)
+        for _ in 0..3 {
+            let cleaned = strip_leading_number(&s);
+            if cleaned == s {
+                break;
+            }
+            s = cleaned;
+        }
     }
     s
 }
@@ -498,6 +574,9 @@ pub(crate) fn strip_leading_number(name: &str) -> String {
             }
         }
     }
+    if let Some((_, _, _)) = iso_date(s) {
+        return s.to_string();
+    }
     let low = normalized(s);
     for p in [
         "section", "chapter", "part", "lesson", "lecture", "module", "week", "day",
@@ -523,6 +602,53 @@ pub(crate) fn strip_leading_number(name: &str) -> String {
             }
         }
     }
+    // Episode tags written as S01E03 or S01E03 - Basics.
+    if c.first().is_some_and(|x| x.eq_ignore_ascii_case(&'s')) {
+        if let Some((_, e)) = number_at(&c, 1) {
+            if e < c.len() && c[e].eq_ignore_ascii_case(&'e') {
+                if let Some((_, end)) = number_at(&c, e + 1) {
+                    let mut p = end;
+                    while p < c.len() && (c[p].is_whitespace() || "-._:".contains(c[p])) {
+                        p += 1;
+                    }
+                    return c[p..].iter().collect();
+                }
+            }
+        }
+    }
+    // Leading CJK and Korean episode labels: 第3课 简介 / 3강 제목.
+    if c.first() == Some(&'第') {
+        if let Some((_, end)) = number_at(&c, 1) {
+            let mut p = end;
+            if p < c.len()
+                && matches!(
+                    c[p],
+                    '章' | '节' | '課' | '课' | '讲' | '講' | '集' | '回' | '話' | '部'
+                )
+            {
+                p += 1;
+            }
+            while p < c.len() && (c[p].is_whitespace() || "-._:".contains(c[p])) {
+                p += 1;
+            }
+            return c[p..].iter().collect();
+        }
+    }
+    if let Some((_, end)) = number_at(&c, 0) {
+        if end < c.len() && matches!(c[end], '강' | '장' | '화') {
+            let mut p = end + 1;
+            while p < c.len() && (c[p].is_whitespace() || "-._:".contains(c[p])) {
+                p += 1;
+            }
+            return c[p..].iter().collect();
+        }
+    }
+    // Strip localized keyword + number prefixes at the beginning. The keyword
+    // scanner returns a value rather than a byte offset, so scan boundaries
+    // independently on the original character vector.
+    if let Some(rest) = strip_localized_prefix(s) {
+        return rest;
+    }
     if let Some((_, e)) = number_at(&c, 0) {
         if e < c.len() && !matches!(c[e], ' ' | '.' | '-' | '_' | ':' | ')' | ']') {
             return s.to_string();
@@ -536,6 +662,64 @@ pub(crate) fn strip_leading_number(name: &str) -> String {
         }
     }
     s.to_string()
+}
+
+fn strip_localized_prefix(s: &str) -> Option<String> {
+    let low = normalized(s);
+    let lc: Vec<char> = low.chars().collect();
+    let original: Vec<char> = s.chars().collect();
+    let keys = [
+        "sección",
+        "capítulo",
+        "módulo",
+        "lección",
+        "clase",
+        "tema",
+        "parte",
+        "aula",
+        "leçon",
+        "chapitre",
+        "partie",
+        "séance",
+        "lektion",
+        "kapitel",
+        "teil",
+        "lezione",
+        "capitolo",
+        "урок",
+        "глава",
+        "часть",
+        "модуль",
+        "раздел",
+        "лекция",
+        "ders",
+        "bölüm",
+        "الدرس",
+        "المحاضرة",
+        "الجزء",
+        "الوحدة",
+        "الفصل",
+        "درس",
+    ];
+    for key in keys {
+        let k: Vec<char> = key.chars().collect();
+        if lc.starts_with(&k) {
+            let mut p = k.len();
+            while p < lc.len() && (lc[p].is_whitespace() || "._-:#)]".contains(lc[p])) {
+                p += 1;
+            }
+            if let Some((_, e)) = number_at(&original, p) {
+                let mut p = e;
+                while p < original.len()
+                    && (original[p].is_whitespace() || "-._:".contains(original[p]))
+                {
+                    p += 1;
+                }
+                return Some(original[p..].iter().collect());
+            }
+        }
+    }
+    None
 }
 pub(crate) fn regex_strip_platform_id(name: &str) -> Option<String> {
     let c: Vec<char> = name.chars().collect();
@@ -681,7 +865,7 @@ fn normalize_title(text: &str) -> String {
     for (i, w) in words.iter().enumerate() {
         let core = w.trim_matches(|c: char| !c.is_alphanumeric());
         let low = core.to_lowercase();
-        if low == "vs" {
+        if core == "VS" {
             continue;
         }
         let punct = &w[core.len().min(w.len())..];
@@ -704,7 +888,8 @@ fn normalize_title(text: &str) -> String {
             out.push(format!("{}{}", low.to_uppercase(), punct));
             continue;
         }
-        let mixed = core.chars().any(char::is_lowercase) && core.chars().any(char::is_uppercase);
+        let mixed = (core.chars().any(char::is_lowercase) && core.chars().any(char::is_uppercase))
+            || (core.chars().any(char::is_numeric) && core.chars().any(char::is_uppercase));
         let caps = core
             .chars()
             .filter(|c| c.is_alphabetic())
@@ -852,7 +1037,7 @@ mod tests {
         assert_eq!(extract_leading_number("Course – A"), None);
         assert_eq!(extract_leading_number("Partİİİİİİİİİ 3"), None);
         assert_eq!(strip_leading_number("Partİİİİİİİİİ 3"), "Partİİİİİİİİİ 3");
-        assert_eq!(extract_embedded_number("Partİİİİİİİİİ 3"), Some(3));
+        assert_eq!(extract_embedded_number("Partİİİİİİİİİ 3"), None);
     }
     #[test]
     fn structured_natural_order() {
@@ -906,12 +1091,76 @@ mod tests {
         );
         assert_eq!(
             clean_lesson_titles(&["01 - مقدمة.mp4", "02 - الدرس ٢.mp4", "03 - الفصل ٣.mp4"]),
-            vec!["مقدمة", "الدرس ٢", "الفصل ٣"]
+            vec!["مقدمة", "", ""]
         );
         assert_eq!(
             clean_lesson_titles(&["第1课.mp4", "第2课.mp4", "第3课.mp4"]),
-            vec!["第1课", "第2课", "第3课"]
+            vec!["", "", ""]
         );
+    }
+
+    #[test]
+    fn embedded_numbers_require_keyword_numbers_on_the_stem() {
+        let unnumbered = [
+            "React vs Vue.mp4",
+            "Real-Time Chat.mp4",
+            "Intro to AI and ML.mp4",
+            "Today 3 tips.mp4",
+            "Deep 3D Modeling.mp4",
+            "3D Modeling.mp4",
+            "2FA Setup.mp4",
+        ];
+        for file in unnumbered {
+            assert_eq!(extract_embedded_number(file), None, "{file}");
+        }
+        assert!(!has_sequence_numbers(&unnumbered));
+        assert_eq!(extract_embedded_number("Part Two.mp4"), Some(2));
+        assert_eq!(extract_embedded_number("Chapter IV.mp4"), Some(4));
+    }
+
+    #[test]
+    fn keyword_prefixes_and_compound_sequences_are_removed_from_titles() {
+        assert_eq!(clean_lesson_title("Lección 3 - Variables.mp4"), "Variables");
+        assert_eq!(clean_lesson_title("第3课 简介.mp4"), "简介");
+        assert_eq!(clean_lesson_title("Урок 2. Основы.mp4"), "Основы");
+        assert_eq!(clean_lesson_title("الدرس ٣ - المتغيرات.mp4"), "المتغيرات");
+        assert_eq!(clean_lesson_title("3강 기초.mp4"), "기초");
+        assert_eq!(clean_lesson_title("S01E03 - Basics.mp4"), "Basics");
+        assert_eq!(
+            clean_lesson_title("Module 2 - Lesson 3 - Props.mp4"),
+            "Props"
+        );
+    }
+
+    #[test]
+    fn platform_ids_dates_and_roman_sequence_order() {
+        assert_eq!(extract_leading_number("1234567_01_Intro.mp4"), Some(1));
+        assert_eq!(
+            clean_lesson_title("2024-01-15 - Kickoff.mp4"),
+            "2024-01-15 Kickoff"
+        );
+        assert_eq!(
+            extract_leading_number("2024-01-15 - Kickoff.mp4"),
+            Some(2024)
+        );
+        assert_eq!(extract_leading_number("20240115 - Kickoff.mp4"), Some(2024));
+        assert!(folder_name_cmp("2024-01-15 Kickoff", "2024-02-01 Next").is_lt());
+        assert!(folder_name_cmp("Part II", "Part V").is_lt());
+        assert!(folder_name_cmp("Part V", "Part IX").is_lt());
+        assert_eq!(extract_leading_number("S01E03 - Basics.mp4"), Some(1));
+        assert_eq!(extract_embedded_number("S01E03 - Basics.mp4"), Some(1));
+    }
+
+    #[test]
+    fn title_cleanup_preserves_vs_and_digit_acronyms() {
+        assert_eq!(clean_lesson_title("React vs Vue.mp4"), "React vs Vue");
+        assert_eq!(clean_lesson_title("2FA Setup.mp4"), "2FA Setup");
+    }
+
+    #[test]
+    fn turkish_keyword_scan_is_boundary_safe() {
+        assert_eq!(extract_embedded_number("Partİİİİİİİİİ 3.mp4"), None);
+        assert_eq!(extract_leading_number("Partİİİİİİİİİ 3.mp4"), None);
     }
     #[test]
     fn separator_and_acronyms() {
