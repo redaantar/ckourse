@@ -1003,10 +1003,14 @@ mod tests {
             e.mime_type = "video/mp2t".to_string();
         }
         let c = parse_source_tree("C", drive, "gdrive:root").unwrap();
-        // "02 Recording.ts" sits beside TypeScript and has no duration: code too.
+        // "02 Recording.ts" sits beside TypeScript and has no duration: code
+        // too. Being numbered, it goes to the preceding lesson; the others
+        // stay course-level.
         assert_eq!(c.total_video_count, 1);
-        assert_eq!(c.resources.len(), 3);
+        assert_eq!(c.resources.len(), 2);
         assert!(c.resources.iter().all(|r| matches!(r.resource_type, ResourceType::Code)));
+        let lesson = &c.sections[0].lessons[0];
+        assert!(lesson.resources.iter().any(|r| matches!(r.resource_type, ResourceType::Code)));
 
         // A lesson-like name with no code beside it is a recording.
         let mut drive = entry_tree("gdrive:", &["01 Intro.mp4", "02 Recording.ts"]);
