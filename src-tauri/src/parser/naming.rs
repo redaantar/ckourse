@@ -806,15 +806,13 @@ pub(crate) fn strip_common_affixes(titles: &mut [String]) {
 }
 pub(crate) fn strip_quality_tags(name: &str) -> String {
     let mut s = name.to_string();
-    let low = s.to_lowercase();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let c: Vec<(usize, char)> = s.char_indices().collect();
     for (idx, (pos, ch)) in c.iter().enumerate() {
         if *ch == '(' || *ch == '[' {
             let close = if *ch == '(' { ')' } else { ']' };
             if let Some((end, _)) = c.iter().skip(idx + 1).find(|(_, x)| *x == close) {
-                let inside = low[pos + 1..*end].trim();
-                let l = inside.to_lowercase();
+                let l = s[pos + 1..*end].trim().to_lowercase();
                 if l.ends_with('p') && l[..l.len() - 1].chars().all(|x| x.is_ascii_digit())
                     || l.contains('x') && l.chars().all(|x| x.is_ascii_digit() || x == 'x')
                     || ["4k", "hd", "fhd", "uhd"].contains(&l.as_str())
@@ -828,8 +826,7 @@ pub(crate) fn strip_quality_tags(name: &str) -> String {
         }
     }
     for tag in ["x264", "hevc", "webrip"] {
-        let l = s.to_lowercase();
-        if let Some(i) = l.find(tag) {
+        if let Some(i) = find_ascii_case_insensitive(&s, tag) {
             ranges.push((i, i + tag.len()))
         }
     }
@@ -844,6 +841,13 @@ pub(crate) fn strip_quality_tags(name: &str) -> String {
         }
     }
     s
+}
+fn find_ascii_case_insensitive(s: &str, needle: &str) -> Option<usize> {
+    s.char_indices().find_map(|(i, _)| {
+        s.get(i..i + needle.len())
+            .filter(|candidate| candidate.eq_ignore_ascii_case(needle))
+            .map(|_| i)
+    })
 }
 fn normalize_title(text: &str) -> String {
     let mut s = text.trim().to_string(); // Separate kebab-case while retaining meaningful intra-word hyphens.
@@ -875,28 +879,32 @@ fn normalize_title(text: &str) -> String {
     let mut out = Vec::new();
     for (i, w) in words.iter().enumerate() {
         let core = w.trim_matches(|c: char| !c.is_alphanumeric());
+        let core_start = w.find(core).unwrap_or(0);
+        let core_end = core_start + core.len();
+        let prefix = &w[..core_start];
+        let suffix = &w[core_end..];
         let low = core.to_lowercase();
         if core == "VS" {
             continue;
         }
-        let punct = &w[core.len().min(w.len())..];
         if core.eq_ignore_ascii_case("UTF-8") {
-            out.push(format!("UTF-8{punct}"));
+            out.push(format!("{prefix}UTF-8{suffix}"));
             continue;
         }
         if ACRONYMS.iter().any(|a| a.eq_ignore_ascii_case(core)) {
             out.push(format!(
-                "{}{}",
+                "{}{}{}",
+                prefix,
                 ACRONYMS
                     .iter()
                     .find(|a| a.eq_ignore_ascii_case(core))
                     .unwrap(),
-                punct
+                suffix
             ));
             continue;
         }
         if roman_num(&low) {
-            out.push(format!("{}{}", low.to_uppercase(), punct));
+            out.push(format!("{prefix}{}{suffix}", low.to_uppercase()));
             continue;
         }
         let mixed = (core.chars().any(char::is_lowercase) && core.chars().any(char::is_uppercase))
@@ -917,7 +925,7 @@ fn normalize_title(text: &str) -> String {
                     .map(|f| f.to_uppercase().collect::<String>() + &c.as_str().to_lowercase())
                     .unwrap_or_default()
             };
-            out.push(format!("{formatted}{punct}"))
+            out.push(format!("{prefix}{formatted}{suffix}"))
         } else {
             out.push(w.to_string())
         }
@@ -1205,6 +1213,40 @@ mod tests {
             "3D Plots and 2FA"
         );
         assert_eq!(clean_lesson_title("mfa-otp-sso.mp4"), "MFA OTP SSO");
+    }
+
+    #[test]
+    fn punctuation_unicode_names_do_not_panic() {
+        let names = [
+            "—Hi.mp4",
+            "01 —Hi.mp4",
+            "–Hi.mkv",
+            "…Hello.webm",
+            "‘Quoted’ title.mp4",
+            "🎬 Trailer.mp4",
+            "Cafe\u{301} notes.mp4",
+            "Title\u{200f} mark.mp4",
+            "👩\u{200d}💻 Lesson.mp4",
+            "！全角句読点.mp4",
+            "-",
+            "",
+            ".",
+            "..mp4",
+            "İ (WEBRip).mp4",
+        ];
+        let results = std::panic::catch_unwind(|| {
+            let _ = clean_lesson_titles(&names);
+            for name in names {
+                let _ = clean_course_title(name);
+                let _ = clean_resource_title(name);
+                let _ = lesson_name_cmp(name, "🎬", true);
+                let _ = extract_leading_number(name);
+                let _ = extract_embedded_number(name);
+            }
+        });
+        assert!(results.is_ok(), "a Unicode punctuation input panicked");
+        assert_eq!(clean_lesson_title("—Hi.mp4"), "—Hi");
+        assert_eq!(clean_lesson_title("01 —Hi.mp4"), "—Hi");
     }
 
     #[test]
