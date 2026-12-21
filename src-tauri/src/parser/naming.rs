@@ -996,10 +996,13 @@ pub(crate) fn clean_course_title(folder_name: &str) -> String {
 pub(crate) fn clean_section_title(folder_name: &str) -> String {
     clean_display_name(folder_name)
 }
+/// Source files keep their exact name ("main.rs"); everything else is
+/// cleaned like a lesson title, including Udemy article and link files
+/// ("003 Course Resources.html" → "Course Resources").
 pub(crate) fn clean_resource_title(file_name: &str) -> String {
     const SOURCE_EXTENSIONS: &[&str] = &[
         "rs", "py", "js", "ts", "tsx", "jsx", "go", "java", "kt", "c", "cpp", "h", "cs", "rb",
-        "php", "swift", "sql", "sh", "ipynb", "json", "toml", "yaml", "yml", "css", "scss", "html",
+        "php", "swift", "sql", "sh", "ipynb", "json", "toml", "yaml", "yml", "css", "scss",
     ];
     if file_name.rsplit_once('.').is_some_and(|(_, ext)| {
         SOURCE_EXTENSIONS
@@ -1007,6 +1010,11 @@ pub(crate) fn clean_resource_title(file_name: &str) -> String {
             .any(|known| ext.eq_ignore_ascii_case(known))
     }) {
         return file_name.to_string();
+    }
+    if let Some((stem, ext)) = file_name.rsplit_once('.') {
+        if ["html", "htm", "url", "webloc", "desktop"].iter().any(|k| ext.eq_ignore_ascii_case(k)) {
+            return clean_display_name(stem);
+        }
     }
     clean_display_name(file_name)
 }
@@ -1239,5 +1247,13 @@ mod tests {
         assert_eq!(lesson_name_cmp("Welcome", "Lesson 1", true), Ordering::Less);
         assert_eq!(lesson_name_cmp("Misc", "Lesson 1", true), Ordering::Greater);
         assert_eq!(folder_name_cmp("Bonus", "Module 9"), Ordering::Greater);
+    }
+
+    #[test]
+    fn link_and_article_resources_get_clean_titles() {
+        assert_eq!(clean_resource_title("003 Course Resources.html"), "Course Resources");
+        assert_eq!(clean_resource_title("004 Join our Community.url"), "Join our Community");
+        assert_eq!(clean_resource_title("Useful links.webloc"), "Useful links");
+        assert_eq!(clean_resource_title("main.rs"), "main.rs");
     }
 }
